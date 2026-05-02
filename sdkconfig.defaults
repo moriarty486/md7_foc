@@ -1,0 +1,5 @@
+# Pin target to ESP32
+CONFIG_IDF_TARGET="esp32"
+
+# esp_simplefoc requires configTICK_RATE_HZ = 1000
+CONFIG_FREERTOS_HZ=1000

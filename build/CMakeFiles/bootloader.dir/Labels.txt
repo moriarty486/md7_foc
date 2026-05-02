@@ -1,0 +1,13 @@
+# Target labels
+ bootloader
+# Source files and their labels
+/Users/steve/eclipse-workspace/esp_stock_idf_foc/build/CMakeFiles/bootloader
+/Users/steve/eclipse-workspace/esp_stock_idf_foc/build/CMakeFiles/bootloader.rule
+/Users/steve/eclipse-workspace/esp_stock_idf_foc/build/CMakeFiles/bootloader-complete.rule
+/Users/steve/eclipse-workspace/esp_stock_idf_foc/build/bootloader-prefix/src/bootloader-stamp/bootloader-build.rule
+/Users/steve/eclipse-workspace/esp_stock_idf_foc/build/bootloader-prefix/src/bootloader-stamp/bootloader-configure.rule
+/Users/steve/eclipse-workspace/esp_stock_idf_foc/build/bootloader-prefix/src/bootloader-stamp/bootloader-download.rule
+/Users/steve/eclipse-workspace/esp_stock_idf_foc/build/bootloader-prefix/src/bootloader-stamp/bootloader-install.rule
+/Users/steve/eclipse-workspace/esp_stock_idf_foc/build/bootloader-prefix/src/bootloader-stamp/bootloader-mkdir.rule
+/Users/steve/eclipse-workspace/esp_stock_idf_foc/build/bootloader-prefix/src/bootloader-stamp/bootloader-patch.rule
+/Users/steve/eclipse-workspace/esp_stock_idf_foc/build/bootloader-prefix/src/bootloader-stamp/bootloader-update.rule

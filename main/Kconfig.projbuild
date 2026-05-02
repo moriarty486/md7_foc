@@ -1,0 +1,15 @@
+menu "Dual FOC Motor Configuration"
+
+config MOTOR_POLE_PAIRS
+    int "Motor pole pair count"
+    default 7
+    help
+        Number of magnetic pole pairs of the BLDC motors.
+
+config SUPPLY_VOLTAGE_MV
+    int "Power supply voltage (mV)"
+    default 12000
+    help
+        Power supply voltage in millivolts.
+
+endmenu
