@@ -120,7 +120,7 @@ extern "C" void app_main(void) {
 
 	/* ─────────────────────────────────────────────────────
 	 *  Commander — serial command interface
-	 *  Use serial commands like:
+	 *  Use serial commands like: test github
 	 *    M1.0    → set motor 1 target to 1.0 rad/s
 	 *    N2.5    → set motor 2 target to 2.5 rad/s
 	 *    A       → full motor 1 command interface
