@@ -133,7 +133,7 @@ extern "C" void app_main(void) {
 	command.add(
 		'B', [](char *cmd) { command.motor(&motor2, cmd); }, (char *)"motor 2");
 
-	ESP_LOGI(TAG, "Starting FOC tasks...GGC");
+	ESP_LOGI(TAG, "Starting FOC tasks...GGCS");
 
 	/* ── Launch motor control tasks on separate cores ──── */
 	xTaskCreatePinnedToCore(motor1_task, "motor1", 4096, NULL, 5, NULL, 0);
