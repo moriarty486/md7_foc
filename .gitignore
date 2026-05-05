@@ -68,3 +68,5 @@ Module.symvers
 Mkfile.old
 dkms.conf
 /build
+/build/bootloader
+/build
