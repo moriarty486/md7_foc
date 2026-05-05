@@ -1,5 +1,4 @@
 # ESP-IDF build output
-/build/
 build/
 
 # ESP-IDF configuration artifacts
@@ -67,6 +66,3 @@ modules.order
 Module.symvers
 Mkfile.old
 dkms.conf
-/build
-/build/bootloader
-/build
