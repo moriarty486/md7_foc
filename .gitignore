@@ -1,5 +1,21 @@
-# Prerequisites
-*.d
+# ESP-IDF build output
+/build/
+build/
+
+# ESP-IDF configuration artifacts
+sdkconfig.old
+
+# Managed components lock file (auto-generated)
+dependencies.lock
+
+# macOS
+.DS_Store
+
+# Eclipse / IDE files
+.settings/
+.project
+.cproject
+.clangd
 
 # Object files
 *.o
@@ -22,7 +38,7 @@
 *.la
 *.lo
 
-# Shared objects (inc. Windows DLLs)
+# Shared objects
 *.dll
 *.so
 *.so.*
@@ -35,6 +51,7 @@
 *.i*86
 *.x86_64
 *.hex
+*.bin
 
 # Debug files
 *.dSYM/
@@ -50,5 +67,3 @@ modules.order
 Module.symvers
 Mkfile.old
 dkms.conf
-/build
-.DS_Store
