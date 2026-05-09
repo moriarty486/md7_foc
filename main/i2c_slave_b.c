@@ -289,6 +289,7 @@ static void IRAM_ATTR isr_handler(void *arg) {
                         if (s_rx_len < SW_I2C_RX_BUF_LEN) {
                             s_rx_buf[s_rx_len] = s_shift_reg;
                             s_rx_len++;
+                            s_dbg_bytes++;
                         }
                     }
                     s_is_addr_byte = false;
@@ -311,13 +312,13 @@ static void IRAM_ATTR isr_handler(void *arg) {
         return;
     }
 
-    /* ── Catch unexpected SCL or SDA edges ───────────────────── */
+    /* ── Catch truly spurious ISRs (both pins unchanged) ─────── */
     if (prev_scl == scl && prev_sda == sda) {
-        /* No change — spurious ISR (shouldn't happen with ANYEDGE) */
+        s_dbg_stuck++;
         return;
     }
-    /* Log stuck / unexpected transition */
-    s_dbg_stuck++;
+    /* Other single‑pin transitions (e.g., SDA with SCL stable
+     * during inter‑bit gaps) are normal — don't count as stuck. */
 }
 
 /* ── Command processing task ─────────────────────────────────────── */
