@@ -1,0 +1,113 @@
+/*
+ * i2c_protocol.h — shared across all three ESP32 projects
+ * Multi-ESP32 Synthesizer Communication Protocol
+ *
+ * This file defines the I²C address map, command codes, parameter IDs,
+ * and enumerations used by Board A (Master), Board B (Motor Controller),
+ * and Board C (Sound Engine).
+ */
+#pragma once
+
+#include <stdint.h>
+
+/* ── I²C Addresses ─────────────────────────────── */
+#define I2C_ADDR_DISPLAY      0x08   /* Board A (master) */
+#define I2C_ADDR_MOTOR        0x09   /* Board B */
+#define I2C_ADDR_AUDIO        0x0A   /* Board C */
+#define I2C_ADDR_AS5600       0x36   /* Magnetic encoder */
+
+/* ── Heartbeat/Ping Command ────────────────────── */
+#define CMD_PING              0xFF   /* Heartbeat ping (no response needed) */
+
+/* ── Board A → Board B Commands ────────────────── */
+#define CMD_SET_MOTOR_ANGLE    0x10  /* + motor(1) + angle_hi(1) + angle_lo(1) */
+#define CMD_READ_MOTOR_ANGLE   0x11  /* + motor(1) → angle_hi + angle_lo */
+#define CMD_SET_MOTOR_MODE     0x12  /* + motor(1) + mode(1) */
+#define CMD_SET_MOTOR_TORQUE   0x13  /* + motor(1) + torque(1) */
+#define CMD_SET_MOTOR_DETENTS  0x14  /* + motor(1) + detents(1) */
+#define CMD_READ_BOTH_ANGLES   0x15  /* → m0_hi + m0_lo + m1_hi + m1_lo */
+
+/* ── Board A → Board C Commands ────────────────── */
+#define CMD_NOTE_ON            0x30  /* + note(1) + velocity(1) */
+#define CMD_NOTE_OFF           0x31  /* + note(1) */
+#define CMD_SELECT_PRESET      0x32  /* + preset(1) */
+#define CMD_SET_PARAM          0x33  /* + param_id(1) + value(1) */
+#define CMD_SET_BPM            0x34  /* + bpm_hi(1) + bpm_lo(1) */
+#define CMD_PLAY_CHORD         0x35  /* + root(1) + quality(1) */
+#define CMD_SET_OCTAVE         0x36  /* + octave(1) [signed] */
+#define CMD_REQ_STATUS         0x37  /* → 7 bytes status */
+#define CMD_LOOPER_CTL         0x38  /* + track(1) + action(1) */
+#define CMD_SET_DRUM_PATTERN   0x39  /* + pattern(1) */
+#define CMD_ALL_NOTES_OFF      0x3A  /* panic */
+
+/* ── Enums ──────────────────────────────────────── */
+typedef enum {
+    PRESET_ANALOG = 0,
+    PRESET_FM,
+    PRESET_SAMPLER
+} sound_preset_t;
+
+typedef enum {
+    MOTOR_MODE_DETENT = 0,
+    MOTOR_MODE_FREE_SPIN,
+    MOTOR_MODE_SPRING_RETURN,
+    MOTOR_MODE_END_STOP
+} motor_mode_t;
+
+typedef enum {
+    LOOPER_RECORD = 0,
+    LOOPER_PLAY,
+    LOOPER_STOP,
+    LOOPER_OVERDUB,
+    LOOPER_CLEAR
+} looper_action_t;
+
+typedef enum {
+    PARAM_VOLUME          = 0x00,
+    PARAM_FX_TYPE         = 0x01,
+    PARAM_FX_MIX          = 0x02,
+    PARAM_FX_TIME         = 0x03,
+    PARAM_FX_FEEDBACK     = 0x04,
+    PARAM_FX_RATE         = 0x05,
+    PARAM_FILTER_CUTOFF   = 0x06,
+    PARAM_FILTER_RES      = 0x07,
+    PARAM_MOTOR0_ASSIGN   = 0x08,
+    PARAM_MOTOR1_ASSIGN   = 0x09,
+    PARAM_ARP_MODE        = 0x0A,
+    PARAM_ARP_OCTAVES     = 0x0B
+} param_id_t;
+
+/* ── Semantic aliases for common effect parameters   */
+#define I2C_PARAM_MASTER_VOLUME     PARAM_VOLUME
+#define I2C_PARAM_REVERB            PARAM_FX_MIX        /* wet/dry for reverb */
+#define I2C_PARAM_CHORUS            PARAM_FX_RATE       /* chorus rate */
+#define I2C_PARAM_DELAY             PARAM_FX_TIME       /* delay time */
+#define I2C_PARAM_FILTER_CUTOFF     PARAM_FILTER_CUTOFF
+#define I2C_PARAM_FILTER_RESONANCE  PARAM_FILTER_RES
+
+typedef enum {
+    ASSIGN_FILTER_CUTOFF  = 0,
+    ASSIGN_FILTER_RES,
+    ASSIGN_FX_MIX,
+    ASSIGN_FX_TIME,
+    ASSIGN_VOLUME,
+    ASSIGN_BPM,
+    ASSIGN_ARP_RATE,
+    ASSIGN_NONE
+} motor_assign_t;
+
+typedef enum {
+    CHORD_MAJOR = 0,
+    CHORD_MINOR,
+    CHORD_DIM,
+    CHORD_AUG
+} chord_quality_t;
+
+typedef enum {
+    EFFECT_REVERB = 0,
+    EFFECT_DELAY,
+    EFFECT_CHORUS,
+    EFFECT_FILTER,
+    EFFECT_TREMOLO,
+    EFFECT_FLANGER
+} effect_type_t;

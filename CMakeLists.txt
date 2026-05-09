@@ -2,9 +2,6 @@
 # CMakeLists in this exact order for cmake to work correctly
 cmake_minimum_required(VERSION 3.16)
 
-# Force IDF target to esp32 — prevents Eclipse from overriding with a stale target
-set(IDF_TARGET "esp32" CACHE STRING "IDF Build Target" FORCE)
-set(CMAKE_TOOLCHAIN_FILE "$ENV{IDF_PATH}/tools/cmake/toolchain-esp32.cmake" CACHE STRING "Toolchain file" FORCE)
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(app-template)
