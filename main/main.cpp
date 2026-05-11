@@ -1,20 +1,23 @@
 /*
  * Dual BLDC Motor FOC Control with AS5600 Sensors
  *
- * I²C topology:
+ * I²C sensor topology:
  *   - HW I2C_NUM_0 (IO18=SCL, IO19=SDA): Sensor 1 (AS5600 Motor 0, addr 0x36)
  *   - HW I2C_NUM_1 (IO5=SCL,  IO23=SDA): Sensor 2 (AS5600 Motor 1, addr 0x36)
- *   - SW I²C slave (IO16=SDA, IO17=SCL): Listens at 0x09 for Board A commands
+ *
+ * Inter-board communication:
+ *   - UART1 (RX=IO16 ← Board A TXD0/IO44, TX=IO17 → Board A RXD0/IO43)
+ *   - Receives framed motor commands from Board A at 115200 baud
  *
  * Both AS5600 sensors run on dedicated hardware I²C ports — no sharing
- * with the inter-board software I²C slave network.
+ * with the inter-board UART network.
  */
 
 #include "esp_log.h"
 #include "esp_simplefoc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "i2c_slave_b.h"
+#include "uart_comm_b.h"
 #include <stdio.h>
 
 static const char *TAG = "FOC";
@@ -60,11 +63,12 @@ extern "C" void app_main(void) {
     ESP_LOGI(TAG, "=== Dual BLDC FOC — esp_simplefoc ===");
 
     /* ─────────────────────────────────────────────────────
-     *  I²C Slave — software I²C on IO16(SDA)/IO17(SCL)
-     *  Listens at 0x09 for Board A commands.
-     *  This is independent of the hardware I²C sensor buses.
+     *  UART — inter‑board command link
+     *  RX=IO16 ← Board A TXD0 (IO44)
+     *  TX=IO17 → Board A RXD0 (IO43)
+     *  Receives framed motor commands at 115200 baud.
      * ───────────────────────────────────────────────────── */
-    i2c_slave_b_init();
+    uart_comm_b_init(115200);
 
     /* ─────────────────────────────────────────────────────
      *  Sensor 1 — AS5600 on I2C_NUM_0 (IO18=SCL, IO19=SDA)

@@ -1,0 +1,45 @@
+/*
+ * uart_comm_b.h — Board B UART Communication Handler
+ *
+ * Replaces the I²C slave on IO16/IO17 with UART:
+ *   IO16 (RX) ← Board A TXD0 (IO44)
+ *   IO17 (TX) → Board A RXD0 (IO43)
+ *
+ * Frame format (binary, little‑endian where applicable):
+ *   SYNC (0xAA) | LENGTH (1B) | CMD (1B) | DATA… | CHECKSUM (1B)
+ *   CHECKSUM = XOR of LENGTH, CMD, and all DATA bytes.
+ *   LENGTH = 1 + number of DATA bytes (i.e. CMD + DATA).
+ */
+
+#pragma once
+
+#include "esp_err.h"
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * Initialise UART1 for inter-board communication.
+ *
+ * @param baud_rate  Baud rate (e.g. 921600)
+ * @return ESP_OK on success
+ */
+esp_err_t uart_comm_b_init(uint32_t baud_rate);
+
+/**
+ * Send a response frame back to Board A.
+ *
+ * @param cmd     Command byte (echo of the received command)
+ * @param data    Payload bytes (may be NULL if len == 0)
+ * @param len     Number of payload bytes
+ * @return ESP_OK on success
+ */
+esp_err_t uart_comm_b_send_response(uint8_t cmd, const uint8_t *data,
+                                    size_t len);
+
+#ifdef __cplusplus
+}
+#endif
