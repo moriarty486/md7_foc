@@ -16,6 +16,7 @@
 #include "i2c_protocol.h"
 #include "pin_config_b.h"
 #include "driver/uart.h"
+#include "driver/gpio.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -78,7 +79,8 @@ static const cmd_info_t s_cmd_table[] = {
 static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
 {
     if (cmd == CMD_PING) {
-        ESP_LOGI(TAG, "<<< HEARTBEAT ping from Board A >>>");
+        ESP_LOGI(TAG, "<<< HEARTBEAT ping from Board A, sending PONG >>>");
+        uart_comm_b_send_response(CMD_PONG, NULL, 0);
         return;
     }
 
@@ -150,6 +152,7 @@ static void uart_event_task(void *pvParameters)
         if (len != 1) continue;
 
         s_dbg_bytes_rx++;
+        ESP_LOGI(TAG, "RX byte: 0x%02X", byte);
 
         switch (s_rx_state) {
 
@@ -258,6 +261,13 @@ esp_err_t uart_comm_b_init(uint32_t baud_rate)
         ESP_LOGE(TAG, "uart_set_pin failed: %s", esp_err_to_name(err));
         return err;
     }
+
+    /* TX floating (driven by UART), RX pulled UP to hold idle HIGH */
+    gpio_set_pull_mode((gpio_num_t)UART_TX_PIN, GPIO_FLOATING);
+    gpio_set_pull_mode((gpio_num_t)UART_RX_PIN, GPIO_PULLUP_ONLY);
+
+    /* Max drive strength on TX for clean edges into Board A */
+    gpio_set_drive_capability((gpio_num_t)UART_TX_PIN, GPIO_DRIVE_CAP_MAX);
 
     err = uart_driver_install(UART_PORT, UART_BUF_SIZE, UART_BUF_SIZE,
                                0, NULL, 0);

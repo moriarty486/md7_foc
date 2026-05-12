@@ -17,7 +17,8 @@
 #define I2C_ADDR_AS5600       0x36   /* Magnetic encoder */
 
 /* ── Heartbeat/Ping Command ────────────────────── */
-#define CMD_PING              0xFF   /* Heartbeat ping (no response needed) */
+#define CMD_PING              0xFF   /* Heartbeat ping → Board B replies with CMD_PONG */
+#define CMD_PONG              0xFE   /* Heartbeat pong → Board B → Board A reply */
 
 /* ── Board A → Board B Commands ────────────────── */
 #define CMD_SET_MOTOR_ANGLE    0x10  /* + motor(1) + angle_hi(1) + angle_lo(1) */

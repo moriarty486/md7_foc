@@ -10,7 +10,7 @@
 /* ── UART Inter-Board Communication (UART1) ── */
 /* RX=IO16 ← Board A TXD0 (IO44), TX=IO17 → Board A RXD0 (IO43) */
 #define PIN_UART_RX           16
-#define PIN_UART_TX           17
+#define PIN_UART_TX           4
 
 /* ── Motor 0 AS5600 Encoder — Hardware I2C_NUM_0 ── */
 #define PIN_M0_ENCODER_SDA   19
