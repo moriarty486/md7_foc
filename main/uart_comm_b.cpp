@@ -2,8 +2,8 @@
  * uart_comm_b.cpp — Board B UART Communication Implementation
  *
  * Replaces the I²C slave. Receives framed motor commands from Board A
- * on IO16 (RX, from Board A TXD0/IO44) and sends responses on IO17
- * (TX, to Board A RXD0/IO43).
+ * on GPIO16 (RX, from Board A TX/GPIO3) and sends responses on GPIO4
+ * (TX, to Board A RX/GPIO46).
  *
  * Frame format (binary):
  *   SYNC (0xAA) | LENGTH (1B) | CMD (1B) | DATA… | CHECKSUM (1B)
@@ -28,8 +28,8 @@ static const char *TAG = "UART_COMM_B";
 
 /* ── UART configuration ──────────────────────────── */
 #define UART_PORT           UART_NUM_1
-#define UART_TX_PIN         PIN_UART_TX     /* IO17 → Board A RXD0 */
-#define UART_RX_PIN         PIN_UART_RX     /* IO16 ← Board A TXD0 */
+#define UART_TX_PIN         PIN_UART_TX     /* GPIO4 → Board A RX */
+#define UART_RX_PIN         PIN_UART_RX     /* GPIO16 ← Board A TX */
 #define UART_BAUD_DEFAULT   115200
 #define UART_BUF_SIZE       1024
 

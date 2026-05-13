@@ -8,7 +8,7 @@
 #pragma once
 
 /* ── UART Inter-Board Communication (UART1) ── */
-/* RX=IO16 ← Board A TXD0 (IO44), TX=IO17 → Board A RXD0 (IO43) */
+/* RX=GPIO16 ← Board A TX (GPIO3), TX=GPIO4 → Board A RX (GPIO46) */
 #define PIN_UART_RX           16
 #define PIN_UART_TX           4
 

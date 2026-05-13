@@ -6,7 +6,7 @@
  *   - HW I2C_NUM_1 (IO5=SCL,  IO23=SDA): Sensor 2 (AS5600 Motor 1, addr 0x36)
  *
  * Inter-board communication:
- *   - UART1 (RX=IO16 ← Board A TXD0/IO44, TX=IO17 → Board A RXD0/IO43)
+ *   - UART1 (RX=GPIO16 ← Board A TX/GPIO3, TX=GPIO4 → Board A RX/GPIO46)
  *   - Receives framed motor commands from Board A at 115200 baud
  *
  * Both AS5600 sensors run on dedicated hardware I²C ports — no sharing
@@ -64,8 +64,8 @@ extern "C" void app_main(void) {
 
     /* ─────────────────────────────────────────────────────
      *  UART — inter‑board command link
-     *  RX=IO16 ← Board A TXD0 (IO44)
-     *  TX=IO17 → Board A RXD0 (IO43)
+     *  RX=GPIO16 ← Board A TX (GPIO3)
+     *  TX=GPIO4 → Board A RX (GPIO46)
      *  Receives framed motor commands at 115200 baud.
      * ───────────────────────────────────────────────────── */
     uart_comm_b_init(115200);

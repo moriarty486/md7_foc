@@ -1,9 +1,9 @@
 /*
  * uart_comm_b.h — Board B UART Communication Handler
  *
- * Replaces the I²C slave on IO16/IO17 with UART:
- *   IO16 (RX) ← Board A TXD0 (IO44)
- *   IO17 (TX) → Board A RXD0 (IO43)
+ * Replaces the I²C slave on GPIO16/GPIO4 with UART:
+ *   GPIO16 (RX) ← Board A TX (GPIO3)
+ *   GPIO4 (TX) → Board A RX (GPIO46)
  *
  * Frame format (binary, little‑endian where applicable):
  *   SYNC (0xAA) | LENGTH (1B) | CMD (1B) | DATA… | CHECKSUM (1B)
