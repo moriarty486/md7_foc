@@ -40,6 +40,19 @@ esp_err_t uart_comm_b_init(uint32_t baud_rate);
 esp_err_t uart_comm_b_send_response(uint8_t cmd, const uint8_t *data,
                                     size_t len);
 
+/**
+ * Send an unsolicited command frame to Board A.
+ * Same wire format as send_response but for Board B → Board A notifications
+ * (e.g. octave shift events from the haptic knob).
+ *
+ * @param cmd     Command byte
+ * @param data    Payload bytes (may be NULL if len == 0)
+ * @param len     Number of payload bytes
+ * @return ESP_OK on success
+ */
+esp_err_t uart_comm_b_send_command(uint8_t cmd, const uint8_t *data,
+                                   size_t len);
+
 #ifdef __cplusplus
 }
 #endif

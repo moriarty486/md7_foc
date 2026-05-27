@@ -27,6 +27,7 @@
 #define CMD_SET_MOTOR_TORQUE   0x13  /* + motor(1) + torque(1) */
 #define CMD_SET_MOTOR_DETENTS  0x14  /* + motor(1) + detents(1) */
 #define CMD_READ_BOTH_ANGLES   0x15  /* → m0_hi + m0_lo + m1_hi + m1_lo */
+#define CMD_OCTAVE_SHIFT       0x16  /* Board B→A: + octave(1) [signed int8] */
 
 /* ── Board A → Board C Commands ────────────────── */
 #define CMD_NOTE_ON            0x30  /* + note(1) + velocity(1) */

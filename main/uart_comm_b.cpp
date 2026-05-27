@@ -72,6 +72,7 @@ static const cmd_info_t s_cmd_table[] = {
     {CMD_SET_MOTOR_TORQUE,  3},   /* CMD + motor + torque */
     {CMD_SET_MOTOR_DETENTS, 3},   /* CMD + motor + detents */
     {CMD_READ_BOTH_ANGLES,  1},   /* CMD only */
+    {CMD_OCTAVE_SHIFT,      2},   /* CMD + octave (signed int8) */
     {CMD_PING,              1},   /* CMD only */
 };
 
@@ -125,6 +126,13 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
             /* Respond with fake angles (all zeros for now) */
             uint8_t resp4[4] = { 0x00, 0x00, 0x00, 0x00 };
             uart_comm_b_send_response(cmd, resp4, sizeof(resp4));
+            break;
+        }
+        case CMD_OCTAVE_SHIFT: {
+            int8_t octave = (int8_t)data[0];
+            ESP_LOGI(TAG, "OCTAVE_SHIFT from Board A: %d (sync)", octave);
+            /* Board A can remotely set the octave; knob will snap to it
+             * on the next haptic loop iteration via s_last_octave update. */
             break;
         }
         default:
@@ -300,11 +308,11 @@ esp_err_t uart_comm_b_init(uint32_t baud_rate)
     return ESP_OK;
 }
 
-esp_err_t uart_comm_b_send_response(uint8_t cmd, const uint8_t *data,
-                                    size_t len)
+esp_err_t uart_comm_b_send_command(uint8_t cmd, const uint8_t *data,
+                                   size_t len)
 {
     if (len > FRAME_MAX_DATA) {
-        ESP_LOGE(TAG, "Response data too long: %u > %u",
+        ESP_LOGE(TAG, "Command data too long: %u > %u",
                  (unsigned)len, FRAME_MAX_DATA);
         return ESP_ERR_INVALID_ARG;
     }
@@ -343,4 +351,11 @@ esp_err_t uart_comm_b_send_response(uint8_t cmd, const uint8_t *data,
     }
 
     return ESP_OK;
+}
+
+esp_err_t uart_comm_b_send_response(uint8_t cmd, const uint8_t *data,
+                                    size_t len)
+{
+    /* Same wire format as send_command */
+    return uart_comm_b_send_command(cmd, data, len);
 }

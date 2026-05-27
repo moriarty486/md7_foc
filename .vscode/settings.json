@@ -4,7 +4,7 @@
     "IDF_TARGET": "esp32"
   },
   "idf.flashType": "UART",
-  "idf.port": "/dev/tty.usbmodem124101",
+  "idf.port": "/dev/tty.usbserial-12420",
   "idf.openOcdConfigs": [
     "board/esp32-wrover-kit-3.3v.cfg"
   ],

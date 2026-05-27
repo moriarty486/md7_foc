@@ -94,6 +94,7 @@ static const cmd_info_t s_cmd_table[] = {
     {CMD_SET_MOTOR_TORQUE,  3},
     {CMD_SET_MOTOR_DETENTS, 3},
     {CMD_READ_BOTH_ANGLES,  1},
+    {CMD_OCTAVE_SHIFT,      2},
 };
 
 static void dispatch_command(const uint8_t *data, size_t len) {

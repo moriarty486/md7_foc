@@ -60,6 +60,7 @@ static const cmd_info_t s_cmd_table[] = {
     {CMD_SET_MOTOR_TORQUE,  2},
     {CMD_SET_MOTOR_DETENTS, 2},
     {CMD_READ_BOTH_ANGLES,  1},
+    {CMD_OCTAVE_SHIFT,      2},
 };
 
 /* ── Command handler ─────────────────────────────── */
