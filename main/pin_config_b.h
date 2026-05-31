@@ -12,13 +12,17 @@
 #define PIN_UART_RX           16
 #define PIN_UART_TX           4
 
-/* ── Motor 0 AS5600 Encoder — Hardware I2C_NUM_0 ── */
-#define PIN_M0_ENCODER_SDA   19
-#define PIN_M0_ENCODER_SCL   18
+/* ── Motor 0 MT6701QT Encoder — SSI (SPI2_HOST) ── */
+/* A/DO→SDA(GPIO19)  B/CLK→SCL(GPIO18)  Z/CSN→IO21 */
+#define PIN_M0_ENCODER_SDA   19          /* DO  — MISO (data from sensor)  */
+#define PIN_M0_ENCODER_SCL   18          /* CLK — SCLK (clock to sensor)   */
+#define PIN_M0_ENCODER_CSN   21          /* CSN — chip select, active low  */
 
-/* ── Motor 1 AS5600 Encoder — Hardware I2C_NUM_1 ── */
-#define PIN_M1_ENCODER_SDA   23
-#define PIN_M1_ENCODER_SCL   5
+/* ── Motor 1 MT6701QT Encoder — SSI (SPI3_HOST) ── */
+/* A/DO→SDA(GPIO23)  B/CLK→SCL(GPIO5)   Z/CSN→IO22 */
+#define PIN_M1_ENCODER_SDA   23          /* DO  — MISO (data from sensor)  */
+#define PIN_M1_ENCODER_SCL   5           /* CLK — SCLK (clock to sensor)   */
+#define PIN_M1_ENCODER_CSN   22          /* CSN — chip select, active low  */
 
 /* ── Motor 0 Current Sense (INA181) ─────────────── */
 #define PIN_CURRENT0_A       ADC_CHANNEL_0  /* SENSOR_VN */

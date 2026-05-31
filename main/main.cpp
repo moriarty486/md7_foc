@@ -1,13 +1,13 @@
 /*
- * Dual BLDC Motor FOC Control with AS5600 Sensors
+ * Dual BLDC Motor FOC Control with MT6701QT SSI Sensors
  *
  * Motor 0 — Detent knob (torque mode).  Twist to any position and it
- *           stays there; notches click at each octave step (~45°).
+ *           stays there; notches click at each octave step (~72°).
  * Motor 1 — DJ mixer‑style disc (velocity mode).
  *
- * I²C sensor topology:
- *   - HW I2C_NUM_0 (IO18=SCL, IO19=SDA): Sensor 1 (AS5600 Motor 0, addr 0x36)
- *   - HW I2C_NUM_1 (IO5=SCL,  IO23=SDA): Sensor 2 (AS5600 Motor 1, addr 0x36)
+ * SSI sensor topology (shared SPI bus concept, separate hosts for isolation):
+ *   - SPI2_HOST: M0  MT6701  (CLK=IO18, DO=IO19, CSN=IO21)
+ *   - SPI3_HOST: M1  MT6701  (CLK=IO5,  DO=IO23, CSN=IO22)
  *
  * Inter-board communication:
  *   - UART1 (RX=GPIO16 ← Board A TX/GPIO3, TX=GPIO4 → Board A RX/GPIO46)
@@ -22,6 +22,8 @@
 #include "freertos/task.h"
 #include "uart_comm_b.h"
 #include "i2c_protocol.h"
+#include "mt6701_ssi.h"
+#include "pin_config_b.h"
 #include <math.h>
 #include <stdio.h>
 
@@ -47,11 +49,17 @@ static int8_t   s_last_octave   = 0;
 static uint32_t s_last_send_ms  = 0;
 static float    s_angle_offset  = 0.0f;  /* zero‑point calibration   */
 
-/* ── Sensor 1 — AS5600 on I2C_NUM_0 (SCL=IO18, SDA=IO19) ────────── */
-static AS5600 sensor1(I2C_NUM_0, GPIO_NUM_18, GPIO_NUM_19);
+/* ── Sensor 0 — MT6701QT SSI on SPI2_HOST (CLK=IO18, DO=IO19, CSN=IO21) ── */
+static MT6701SSI sensor0((gpio_num_t)PIN_M0_ENCODER_CSN,
+                          (gpio_num_t)PIN_M0_ENCODER_SCL,
+                          (gpio_num_t)PIN_M0_ENCODER_SDA,
+                          SPI2_HOST);
 
-/* ── Sensor 2 — AS5600 on I2C_NUM_1 (SCL=IO5, SDA=IO23) ─────────── */
-static AS5600 sensor2(I2C_NUM_1, GPIO_NUM_5, GPIO_NUM_23);
+/* ── Sensor 1 — MT6701QT SSI on SPI3_HOST (CLK=IO5,  DO=IO23, CSN=IO22) ── */
+static MT6701SSI sensor1((gpio_num_t)PIN_M1_ENCODER_CSN,
+                          (gpio_num_t)PIN_M1_ENCODER_SCL,
+                          (gpio_num_t)PIN_M1_ENCODER_SDA,
+                          SPI3_HOST);
 
 /* ── Motor 0 — Detent knob (torque mode) ────────────────────────── */
 static BLDCMotor motor0(6);                    /* pole-pair count */
@@ -78,13 +86,11 @@ static BLDCDriver3PWM driver1(26, 27, 14);     /* phA, phB, phC — MCPWM group 
 static void motor0_knob_task(void *arg)
 {
     (void)arg;
-    ESP_LOGI(TAG, "Motor 0 detent-knob task started");
 
     TickType_t last_wake = xTaskGetTickCount();
     const TickType_t period = pdMS_TO_TICKS(1);   /* 1 kHz loop */
 
     int8_t current_octave = 0;
-    uint32_t last_angle_print_ms = 0;
 
     for (;;) {
         /* ── FOC current sensing ───────────────────────── */
@@ -147,21 +153,11 @@ static void motor0_knob_task(void *arg)
 
             uint8_t payload = (uint8_t)new_oct;
             uart_comm_b_send_command(CMD_OCTAVE_SHIFT, &payload, 1);
-            ESP_LOGI(TAG, "→ Octave %d (angle=%.0f°)",
-                     new_oct, (double)(a * 180.0f / M_PI));
         } else if ((now_ms - s_last_send_ms) >= KNOB_RESEND_MS) {
             /* Periodic re‑send while stable */
             s_last_send_ms = now_ms;
             uint8_t payload = (uint8_t)s_last_octave;
             uart_comm_b_send_command(CMD_OCTAVE_SHIFT, &payload, 1);
-        }
-
-        /* ── Realtime angle debug (every 200 ms) ──────── */
-        if ((now_ms - last_angle_print_ms) >= 200) {
-            last_angle_print_ms = now_ms;
-            ESP_LOGI(TAG, "Knob: angle=%.1f°  oct=%d  torque=%.2f  vel=%.1f",
-                     (double)(a * 180.0f / M_PI), new_oct,
-                     (double)torque, (double)velocity);
         }
 
         vTaskDelayUntil(&last_wake, period);
@@ -174,10 +170,36 @@ static void motor0_knob_task(void *arg)
 static void motor1_disc_task(void *arg)
 {
     (void)arg;
-    ESP_LOGI(TAG, "Motor 1 DJ disc task started");
+
+    uint32_t last_print_ms = 0;
+
     for (;;) {
         motor1.loopFOC();
         motor1.move();
+
+        /* ── Print encoder angle + mag field status (every 50 ms) ── */
+        uint32_t now_ms = esp_timer_get_time() / 1000;
+        if ((now_ms - last_print_ms) >= 50) {
+            last_print_ms = now_ms;
+            float raw_deg0 = sensor0.getSensorAngle() * 180.0f / (float)M_PI;
+            float raw_deg1 = sensor1.getSensorAngle() * 180.0f / (float)M_PI;
+
+            /* ── Magnetic field flags ─────────────────────── */
+            const char *mag0 = "OK";
+            if (sensor0.isMagTooStrong()) mag0 = "HI";
+            if (sensor0.isMagTooWeak())   mag0 = "LO";
+            if (sensor0.isMagTooStrong() && sensor0.isMagTooWeak()) mag0 = "??";
+
+            const char *mag1 = "OK";
+            if (sensor1.isMagTooStrong()) mag1 = "HI";
+            if (sensor1.isMagTooWeak())   mag1 = "LO";
+            if (sensor1.isMagTooStrong() && sensor1.isMagTooWeak()) mag1 = "??";
+
+            ESP_LOGI(TAG, "MT6701 Encoder: M0=%.1f° mag=%s  M1=%.1f° mag=%s",
+                     (double)raw_deg0, mag0,
+                     (double)raw_deg1, mag1);
+        }
+
         vTaskDelay(pdMS_TO_TICKS(1));
     }
 }
@@ -187,35 +209,28 @@ static void motor1_disc_task(void *arg)
  * ───────────────────────────────────────────────────────────────── */
 extern "C" void app_main(void)
 {
-    /* ── Debug output ────────────────────────────────────── */
-    SimpleFOCDebug::enable();
-    Serial.begin(115200);
+    /* ── Suppress non-encoder log output ───────────────── */
+    esp_log_level_set("*", ESP_LOG_WARN);
+    esp_log_level_set(TAG, ESP_LOG_INFO);  /* allow only FOC tag INFO */
 
-    ESP_LOGI(TAG, "=== Dual BLDC FOC — esp_simplefoc ===");
-    ESP_LOGI(TAG, "Motor 0: detent knob (octave switch)");
-    ESP_LOGI(TAG, "Motor 1: DJ mixer disc (velocity)");
+    Serial.begin(115200);  /* needed for Commander input */
 
-    /* ─────────────────────────────────────────────────────
-     *  UART — inter‑board command link
+    /* ── UART — inter‑board command link
      *  RX=GPIO16 ← Board A TX (GPIO3)
      *  TX=GPIO4  → Board A RX (GPIO46)
      * ───────────────────────────────────────────────────── */
     uart_comm_b_init(115200);
 
     /* ─────────────────────────────────────────────────────
-     *  Sensor 1 — AS5600 on I2C_NUM_0 (IO18=SCL, IO19=SDA)
+     *  Sensor 0 — MT6701QT SSI (SPI2: CLK=IO18, DO=IO19, CSN=IO21)
+     * ───────────────────────────────────────────────────── */
+    sensor0.init();
+
+    /* ── Sensor 1 — MT6701QT SSI (SPI3: CLK=IO5,  DO=IO23, CSN=IO22)
      * ───────────────────────────────────────────────────── */
     sensor1.init();
-    ESP_LOGI(TAG, "Sensor 1 (Motor 0 knob) initialized on I2C_NUM_0");
 
-    /* ─────────────────────────────────────────────────────
-     *  Sensor 2 — AS5600 on I2C_NUM_1 (IO5=SCL, IO23=SDA)
-     * ───────────────────────────────────────────────────── */
-    sensor2.init();
-    ESP_LOGI(TAG, "Sensor 2 (Motor 1 disc) initialized on I2C_NUM_1");
-
-    /* ─────────────────────────────────────────────────────
-     *  Driver 0 — MCPWM group 0 (pins 32, 33, 25)
+    /* ── Driver 0 — MCPWM group 0 (pins 32, 33, 25)
      * ───────────────────────────────────────────────────── */
     driver0.voltage_power_supply = 12;
     driver0.voltage_limit = 11;
@@ -233,7 +248,7 @@ extern "C" void app_main(void)
      *  Detent notches click at each ~45° octave step.
      *  No spring — knob stays where the user leaves it.
      * ───────────────────────────────────────────────────── */
-    motor0.linkSensor(&sensor1);
+    motor0.linkSensor(&sensor0);
     motor0.linkDriver(&driver0);
     motor0.foc_modulation = FOCModulationType::SpaceVectorPWM;
     motor0.controller = MotionControlType::torque;
@@ -248,13 +263,10 @@ extern "C" void app_main(void)
      * electrical zero.  Latch that angle as reference for detents. */
     vTaskDelay(pdMS_TO_TICKS(500));  /* let the shaft settle */
     s_angle_offset = 6.0f;  /* hardcoded zero-point */
-    ESP_LOGI(TAG, "Motor 0 (detent knob) ready — zero=%.1f°",
-             (double)(s_angle_offset * 180.0f / M_PI));
 
-    /* ─────────────────────────────────────────────────────
-     *  Motor 1 — DJ mixer disc (velocity control)
+    /* ── Motor 1 — DJ mixer disc (velocity control)
      * ───────────────────────────────────────────────────── */
-    motor1.linkSensor(&sensor2);
+    motor1.linkSensor(&sensor1);
     motor1.linkDriver(&driver1);
     motor1.foc_modulation = FOCModulationType::SpaceVectorPWM;
     motor1.controller = MotionControlType::velocity;
@@ -265,14 +277,11 @@ extern "C" void app_main(void)
     motor1.voltage_sensor_align = 2;
     motor1.LPF_velocity.Tf = 0.00f;
 
-    motor1.useMonitoring(Serial);
     motor1.init();
     motor1.initFOC();
     motor1.target = 5;
-    ESP_LOGI(TAG, "Motor 1 (DJ disc) ready");
 
-    /* ─────────────────────────────────────────────────────
-     *  Commander — serial command interface
+    /* ── Commander — serial command interface
      *    A → motor 0 (knob),  B → motor 1 (disc)
      * ───────────────────────────────────────────────────── */
     static Commander command = Commander(Serial);
@@ -286,11 +295,7 @@ extern "C" void app_main(void)
     command.add(
         'Z', [](char *) {
             s_angle_offset = motor0.shaft_angle;
-            ESP_LOGI(TAG, "Zero calibrated — offset=%.1f°",
-                     (double)(s_angle_offset * 180.0f / M_PI));
         }, (char *)"calibrate zero");
-
-    ESP_LOGI(TAG, "Starting FOC tasks...");
 
     xTaskCreatePinnedToCore(motor0_knob_task, "motor0_knob",
                             4096, NULL, 5, NULL, 0);
@@ -301,7 +306,6 @@ extern "C" void app_main(void)
     {
         uint8_t init_oct = 0;
         uart_comm_b_send_command(CMD_OCTAVE_SHIFT, &init_oct, 1);
-        ESP_LOGI(TAG, "→ Initial octave 0 sent to Board A");
     }
 
     /* ── Main loop: handle serial commands ────────────── */
