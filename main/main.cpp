@@ -39,9 +39,9 @@ static const char *TAG = "FOC";
  *  Velocity LPF (below) filters encoder noise that would otherwise
  *  feed through the damping term and cause jitter.
  * ───────────────────────────────────────────────────────────────── */
-#define KNOB_SPRING_STRENGTH    3.0f             /* V — strong pull overcomes stiction */
-#define KNOB_NOTCH_STRENGTH     0.3f             /* V — detent click at boundaries   */
-#define KNOB_DAMPING            0.3f             /* V/(rad/s) — light damping        */
+#define KNOB_SPRING_STRENGTH    1.8f             /* V — strong pull overcomes stiction */
+#define KNOB_NOTCH_STRENGTH     0.18f            /* V — detent click at boundaries   */
+#define KNOB_DAMPING            0.18f            /* V/(rad/s) — light damping        */
 #define KNOB_STEP_RAD           ((2.0f * (float)M_PI) / 5.0f)  /* 72° per octave, 5 equal regions */
 #define KNOB_RESEND_MS          200              /* periodic re-send interval         */
 #define KNOB_NOTCH_WIDTH        0.15f            /* rad — width of each boundary notch */
@@ -247,15 +247,15 @@ extern "C" void app_main(void)
 
     /* ── Driver 0 — MCPWM group 0 (pins 32, 33, 25)
      * ───────────────────────────────────────────────────── */
-    driver0.voltage_power_supply = 12;
-    driver0.voltage_limit = 11;
+    driver0.voltage_power_supply = 5;
+    driver0.voltage_limit = 4.5;
     driver0.init(0);
 
     /* ─────────────────────────────────────────────────────
      *  Driver 1 — MCPWM group 1 (pins 26, 27, 14)
      * ───────────────────────────────────────────────────── */
-    driver1.voltage_power_supply = 12;
-    driver1.voltage_limit = 11;
+    driver1.voltage_power_supply = 5;
+    driver1.voltage_limit = 4.5;
     driver1.init(1);
 
     /* ─────────────────────────────────────────────────────
@@ -272,8 +272,8 @@ extern "C" void app_main(void)
     motor0.foc_modulation = FOCModulationType::SpaceVectorPWM;
     motor0.controller = MotionControlType::torque;
     motor0.torque_controller = TorqueControlType::voltage;
-    motor0.voltage_limit = 11;
-    motor0.voltage_sensor_align = 2;
+    motor0.voltage_limit = 4.5;
+    motor0.voltage_sensor_align = 0.8;
 
     /* ── Velocity LPF: filters encoder differentiation noise
      *     so the damping term acts on real mechanical velocity,
@@ -303,8 +303,8 @@ extern "C" void app_main(void)
 
     motor1.PID_velocity.P = 0.02f;
     motor1.PID_velocity.I = 4.0f;
-    motor1.voltage_limit = 11;
-    motor1.voltage_sensor_align = 2;
+    motor1.voltage_limit = 4.5;
+    motor1.voltage_sensor_align = 0.8;
     motor1.LPF_velocity.Tf = 0.00f;
 
     motor1.init();

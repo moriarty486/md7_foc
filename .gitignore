@@ -10,6 +10,9 @@ dependencies.lock
 # macOS
 .DS_Store
 
+# VS Code
+.vscode/
+
 # Eclipse / IDE files
 .settings/
 .project
