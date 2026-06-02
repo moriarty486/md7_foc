@@ -24,13 +24,13 @@
 #define PIN_M1_ENCODER_SCL   5           /* CLK — SCLK (clock to sensor)   */
 #define PIN_M1_ENCODER_CSN   22          /* CSN — chip select, active low  */
 
-/* ── Motor 0 Current Sense (INA181) ─────────────── */
-#define PIN_CURRENT0_A       ADC_CHANNEL_0  /* SENSOR_VN */
-#define PIN_CURRENT0_B       ADC_CHANNEL_3  /* SENSOR_VP */
+/* ── Motor 0 Current Sense (INA181A1, 20V/V gain, 20mΩ shunt) ── */
+#define PIN_CURRENT0_A        GPIO_NUM_36   /* ADC1_CH0 — SENSOR_VN */
+#define PIN_CURRENT0_B        GPIO_NUM_39   /* ADC1_CH3 — SENSOR_VP */
 
-/* ── Motor 1 Current Sense (INA181) ─────────────── */
-#define PIN_CURRENT1_A       ADC_CHANNEL_7  /* IO35 */
-#define PIN_CURRENT1_B       ADC_CHANNEL_6  /* IO34 */
+/* ── Motor 1 Current Sense (INA181A1, 20V/V gain, 20mΩ shunt) ── */
+#define PIN_CURRENT1_A        GPIO_NUM_35   /* ADC1_CH7 */
+#define PIN_CURRENT1_B        GPIO_NUM_34   /* ADC1_CH6 */
 
 /* ── Motor 0 PWM Outputs ────────────────────────── */
 #define PIN_PWM0_A           32

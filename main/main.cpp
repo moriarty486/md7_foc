@@ -1,11 +1,12 @@
 /*
  * Dual BLDC Motor FOC Control with MT6701QT SSI Sensors
  *
- * Motor 0 — Detent knob (torque mode).  Twist to any position and it
- *           stays there; notches click at each octave step (~72°).
+ * Motor 0 — Detent knob (voltage torque mode, LOCKED).
+ *           Twist to any position and it stays there;
+ *           notches click at each octave step (~72°).
  * Motor 1 — DJ mixer‑style disc (velocity mode).
  *
- * SSI sensor topology (shared SPI bus concept, separate hosts for isolation):
+ * SSI sensor topology (separate SPI hosts for isolation):
  *   - SPI2_HOST: M0  MT6701  (CLK=IO18, DO=IO19, CSN=IO21)
  *   - SPI3_HOST: M1  MT6701  (CLK=IO5,  DO=IO23, CSN=IO22)
  *
@@ -29,17 +30,18 @@
 
 static const char *TAG = "FOC";
 
+
+
 /* ─────────────────────────────────────────────────────────────────
- *  Detent knob parameters (Motor 0)
+ *  Detent knob parameters (Motor 0) — voltage torque mode
  *
- *  Each octave region has a local spring pulling toward its center.
- *  Detent notches at the boundaries between regions create tactile
- *  clicks when crossing from one octave to the next.
- *  Damping resists motion so the wheel doesn't free‑spin.
+ *  Spring pulls toward region center; damping smooths the return.
+ *  Velocity LPF (below) filters encoder noise that would otherwise
+ *  feed through the damping term and cause jitter.
  * ───────────────────────────────────────────────────────────────── */
-#define KNOB_SPRING_STRENGTH    6.0f             /* local spring toward region center */
-#define KNOB_NOTCH_STRENGTH     3.5f             /* detent feel at region boundaries  */
-#define KNOB_DAMPING            0.8f             /* velocity damping                  */
+#define KNOB_SPRING_STRENGTH    3.0f             /* V — strong pull overcomes stiction */
+#define KNOB_NOTCH_STRENGTH     0.3f             /* V — detent click at boundaries   */
+#define KNOB_DAMPING            0.3f             /* V/(rad/s) — light damping        */
 #define KNOB_STEP_RAD           ((2.0f * (float)M_PI) / 5.0f)  /* 72° per octave, 5 equal regions */
 #define KNOB_RESEND_MS          200              /* periodic re-send interval         */
 #define KNOB_NOTCH_WIDTH        0.15f            /* rad — width of each boundary notch */
@@ -62,11 +64,11 @@ static MT6701SSI sensor1((gpio_num_t)PIN_M1_ENCODER_CSN,
                           SPI3_HOST);
 
 /* ── Motor 0 — Detent knob (torque mode) ────────────────────────── */
-static BLDCMotor motor0(6);                    /* pole-pair count */
+static BLDCMotor motor0(7);                    /* pole-pair count */
 static BLDCDriver3PWM driver0(32, 33, 25);     /* phA, phB, phC — MCPWM group 0 */
 
 /* ── Motor 1 — DJ mixer disc (velocity mode) ─────────────────────── */
-static BLDCMotor motor1(6);                    /* pole-pair count */
+static BLDCMotor motor1(7);                    /* pole-pair count */
 static BLDCDriver3PWM driver1(26, 27, 14);     /* phA, phB, phC — MCPWM group 1 */
 
 /* ─────────────────────────────────────────────────────────────────
@@ -114,10 +116,23 @@ static void motor0_knob_task(void *arg)
         if (raw >  2) raw =  2;
         int8_t new_oct = (int8_t)(raw + 1);
 
-        /* ── Local spring — pulls toward region center ───
-         *   Centers at raw·step: -144°, -72°, 0°, +72°, +144° */
+        /* ── Linear spring — pulls toward region center ──
+         *   Centers at raw·step: -144°, -72°, 0°, +72°, +144°    */
         float region_center  = (float)raw * KNOB_STEP_RAD;
-        float spring_torque  = -KNOB_SPRING_STRENGTH * (a - region_center);
+        float error          = a - region_center;
+        float spring_torque  = -KNOB_SPRING_STRENGTH * error;
+
+        /* ── Anti‑stiction nudge ────────────────────────────
+         *   When the knob is stationary near center, the linear
+         *   spring may be too weak to overcome motor stiction.
+         *   Apply a 0.5V nudge toward center — only at low
+         *   velocity so it disengages once movement starts,
+         *   preventing limit‑cycle oscillation.               */
+        if (fabsf(velocity) < 0.5f && fabsf(error) > 0.01f) {
+            if (fabsf(spring_torque) < 0.5f) {
+                spring_torque = (error > 0.0f) ? -0.5f : 0.5f;
+            }
+        }
 
         /* ── Detent notches at boundaries BETWEEN regions ─
          *   Boundaries sit midway between adjacent centers:
@@ -244,9 +259,13 @@ extern "C" void app_main(void)
     driver1.init(1);
 
     /* ─────────────────────────────────────────────────────
-     *  Motor 0 — Detent knob (torque control)
-     *  Detent notches click at each ~45° octave step.
-     *  No spring — knob stays where the user leaves it.
+     *  Motor 0 — Detent knob (voltage torque mode — LOCKED)
+     *
+     *  Voltage control is the correct choice for haptic
+     *  detent feedback.  Current sense is deliberately
+     *  excluded to prevent accidental foc_current switching
+     *  (which would shake violently without proper PI tuning
+     *  and sensor calibration).
      * ───────────────────────────────────────────────────── */
     motor0.linkSensor(&sensor0);
     motor0.linkDriver(&driver0);
@@ -256,13 +275,24 @@ extern "C" void app_main(void)
     motor0.voltage_limit = 11;
     motor0.voltage_sensor_align = 2;
 
+    /* ── Velocity LPF: filters encoder differentiation noise
+     *     so the damping term acts on real mechanical velocity,
+     *     not sensor jitter.  5 ms time constant at 1 kHz loop. */
+    motor0.LPF_velocity.Tf = 0.0015f;
+
     motor0.init();
     motor0.initFOC();
 
+    /* ── Re-assert voltage mode: initFOC may reset defaults.
+     *     This prevents the Commander 'ATC2' from switching
+     *     to foc_current (which needs linked current_sense). */
+    motor0.torque_controller = TorqueControlType::voltage;
+
     /* Auto‑calibrate zero: after initFOC the motor shaft rests at its
-     * electrical zero.  Latch that angle as reference for detents. */
+     * electrical zero.  Read the actual shaft angle and use it as the
+     * reference so region centers align with physical knob positions. */
     vTaskDelay(pdMS_TO_TICKS(500));  /* let the shaft settle */
-    s_angle_offset = 6.0f;  /* hardcoded zero-point */
+    s_angle_offset = motor0.shaft_angle;
 
     /* ── Motor 1 — DJ mixer disc (velocity control)
      * ───────────────────────────────────────────────────── */
