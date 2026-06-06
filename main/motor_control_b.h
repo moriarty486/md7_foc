@@ -31,11 +31,20 @@ void motor_control_get_both_angles_deg(float *m0_deg, float *m1_deg);
 /** Emergency stop: zero torque on both motors. */
 void motor_control_estop(void);
 
+/** Recalibrate zero-point and move motor 0 to zero position. */
+void motor_control_calibrate_zero(void);
+
+/** Snap both motors to angle 0 without changing calibration offset. */
+void motor_control_snap_both_to_zero(void);
+
 /** Get the current motor mode for a motor. */
 motor_mode_t motor_control_get_mode(uint8_t motor_idx);
 
 /** Access current detent count for haptic loop. */
 extern uint8_t s_detents[2];
+
+/** Zero-point calibration offset per motor (rad, from main.cpp). */
+extern float s_angle_offset[2];
 
 #ifdef __cplusplus
 }

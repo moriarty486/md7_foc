@@ -74,6 +74,8 @@ static const cmd_info_t s_cmd_table[] = {
     {CMD_SET_MOTOR_DETENTS, 3},   /* CMD + motor + detents */
     {CMD_READ_BOTH_ANGLES,  1},   /* CMD only */
     {CMD_OCTAVE_SHIFT,      2},   /* CMD + octave (signed int8) */
+    {CMD_CALIBRATE_ZERO,    1},   /* CMD only */
+    {CMD_SNAP_TO_ZERO,      1},   /* CMD only */
     {CMD_PING,              1},   /* CMD only */
 };
 
@@ -133,11 +135,7 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
         case CMD_SET_MOTOR_DETENTS: {
             uint8_t motor = data[0];
             uint8_t detents = data[1];
-            ESP_LOGW(TAG, "!!! SET_DETENTS motor=%u detents=%u (was %u) !!!",
-                     motor, detents, s_detents[motor]);
             motor_control_set_detents(motor, detents);
-            ESP_LOGW(TAG, "!!! DETENTS now: M0=%u M1=%u !!!",
-                     s_detents[0], s_detents[1]);
             break;
         }
         case CMD_READ_BOTH_ANGLES: {
@@ -159,10 +157,16 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
         case CMD_OCTAVE_SHIFT: {
             int8_t octave = (int8_t)data[0];
             ESP_LOGI(TAG, "OCTAVE_SHIFT from Board A: %d (sync)", octave);
-            /* Board A can remotely set the octave; knob will snap to it
-             * on the next haptic loop iteration via s_last_octave update. */
             break;
         }
+        case CMD_CALIBRATE_ZERO:
+            ESP_LOGI(TAG, "CALIBRATE_ZERO received");
+            motor_control_calibrate_zero();
+            break;
+        case CMD_SNAP_TO_ZERO:
+            ESP_LOGI(TAG, "SNAP_TO_ZERO received — moving both motors to 0");
+            motor_control_snap_both_to_zero();
+            break;
         default:
             break;
         }

@@ -19,6 +19,8 @@
 #include "esp_log.h"
 #include "esp_simplefoc.h"
 #include "esp_timer.h"
+#include "nvs_flash.h"
+#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "uart_comm_b.h"
@@ -49,8 +51,7 @@ static const char *TAG = "FOC";
 
 /* ── Knob state ────────────────────────────────────────────────── */
 static int8_t   s_last_octave   = 0;
-static uint32_t s_last_send_ms  = 0;
-float   s_angle_offset  = 0.0f;  /* zero‑point calibration (non-static for motor_control_b.cpp) */
+float   s_angle_offset[2] = {0.0f, 0.0f};  /* zero‑point calibration per motor (non-static for motor_control_b.cpp) */
 
 /* ── Sensor 0 — MT6701QT SSI on SPI2_HOST (CLK=IO18, DO=IO19, CSN=IO21) ── */
 MT6701SSI sensor0((gpio_num_t)PIN_M0_ENCODER_CSN,
@@ -101,7 +102,7 @@ static void motor0_knob_task(void *arg)
 
         /* ── Read mechanical angle & velocity ──────────── */
         float raw_angle = motor0.shaft_angle;           /* rad */
-        float angle     = raw_angle - s_angle_offset;   /* calibrated */
+        float angle     = raw_angle - s_angle_offset[0];   /* calibrated */
         float velocity  = motor0.shaft_velocity;        /* rad/s */
 
         /* ── Normalise to [-π, +π] ────────────────────── */
@@ -161,13 +162,24 @@ static void motor0_knob_task(void *arg)
             }
         }
 
-        /* Torque = local spring + boundary notches + damping.
-         * Spring pulls to region center; notches push away
-         * from boundaries — both forces align.              */
-        float torque = spring_torque + notch_torque - KNOB_DAMPING * velocity;
+        /* Torque computation — skip if motor is in angle-control mode
+         * (e.g. during calibration).  The calibration routine sets
+         * target directly. */
+        float torque;
+        if (motor0.controller == MotionControlType::angle) {
+            /* Let external calibration control the target — no override */
+            motor0.move();
+        } else if (motor_control_get_mode(0) == MOTOR_MODE_FREE_SPIN) {
+            torque = 0.0f;
+            motor0.target = torque;
+            motor0.move();
+        } else {
+            torque = spring_torque + notch_torque - KNOB_DAMPING * velocity;
+            motor0.target = torque;
+            motor0.move();
+        }
 
-        motor0.target = torque;
-        motor0.move();
+        /* Skip octave/status update during angle mode (calibration) */
 
         /* ── Update octave with hysteresis + debounce ─── */
         uint32_t now_ms = esp_timer_get_time() / 1000;
@@ -194,7 +206,7 @@ static void motor0_knob_task(void *arg)
             /* Read normalized calibrated angles, force to [0,360) */
             float m0_deg = a * 180.0f / (float)M_PI;
             if (m0_deg < 0.0f) m0_deg += 360.0f;
-            float m1_raw = motor1.shaft_angle * 180.0f / (float)M_PI;
+            float m1_raw = (motor1.shaft_angle - s_angle_offset[1]) * 180.0f / (float)M_PI;
             float m1_deg = fmodf(m1_raw, 360.0f);
             if (m1_deg < 0.0f) m1_deg += 360.0f;
             uint16_t a0 = (uint16_t)(m0_deg * 100.0f);
@@ -239,44 +251,70 @@ static void motor1_disc_task(void *arg)
 {
     (void)arg;
 
-    uint32_t last_print_ms = 0;
     #define DISC_DAMPING  0.8f   /* V/(rad/s) — moderate flywheel friction */
     #define DISC_DEADBAND 0.6f   /* rad/s — below this, zero torque (silence) */
 
     for (;;) {
         motor1.loopFOC();
 
-        /* Velocity damping with deadband: below threshold, zero torque
-         * to prevent encoder-noise-driven vibration at rest. */
-        float vel = motor1.shaft_velocity;
-        if (fabsf(vel) < DISC_DEADBAND) {
+        /* Respect FREE_SPIN mode — zero torque, no damping */
+        /* Also skip when in angle-control mode (e.g. snap-to-zero) */
+        if (motor1.controller == MotionControlType::angle) {
+            /* Let external angle control handle movement — no override */
+        } else if (motor_control_get_mode(1) == MOTOR_MODE_FREE_SPIN) {
             motor1.target = 0.0f;
+        } else if (motor_control_get_mode(1) == MOTOR_MODE_DETENT) {
+            /* ── Same detent haptics as motor 0 ──────────── */
+            float raw_angle = motor1.shaft_angle;
+            float angle     = raw_angle - s_angle_offset[1];
+            float velocity  = motor1.shaft_velocity;
+
+            float a = fmodf(angle, 2.0f * (float)M_PI);
+            if (a >  (float)M_PI) a -= 2.0f * (float)M_PI;
+            if (a < -(float)M_PI) a += 2.0f * (float)M_PI;
+
+            float step_rad = (2.0f * (float)M_PI) / (float)s_detents[1];
+            int raw = (int)roundf(a / step_rad);
+            int half_det = (int)s_detents[1] / 2;
+            if (raw < -half_det) raw = -half_det;
+            if (raw >  half_det) raw =  half_det;
+
+            float region_center = (float)raw * step_rad;
+            float error         = a - region_center;
+            float spring_torque = -KNOB_SPRING_STRENGTH * error;
+
+            /* Anti‑stiction nudge */
+            if (fabsf(velocity) < 0.5f && fabsf(error) > 0.01f) {
+                if (fabsf(spring_torque) < 0.5f) {
+                    spring_torque = (error > 0.0f) ? -0.5f : 0.5f;
+                }
+            }
+
+            /* Detent notches */
+            float notch_torque = 0.0f;
+            int detents = (int)s_detents[1];
+            for (int i = 0; i < detents; i++) {
+                float boundary = ((float)i + 0.5f) * step_rad;
+                float dist     = a - boundary;
+                if (fabsf(dist) < KNOB_NOTCH_WIDTH) {
+                    notch_torque += KNOB_NOTCH_STRENGTH
+                                    * sinf(dist * (float)M_PI / KNOB_NOTCH_WIDTH);
+                }
+            }
+
+            float torque = spring_torque + notch_torque - KNOB_DAMPING * velocity;
+            motor1.target = torque;
         } else {
-            motor1.target = -DISC_DAMPING * vel;
+            /* END_STOP / SPRING_RETURN fallback: velocity damping */
+            float vel = motor1.shaft_velocity;
+            if (fabsf(vel) < DISC_DEADBAND) {
+                motor1.target = 0.0f;
+            } else {
+                motor1.target = -DISC_DAMPING * vel;
+            }
         }
 
         motor1.move();
-
-        /* ── Print encoder angle + mag field status (every 50 ms) ── */
-        uint32_t now_ms = esp_timer_get_time() / 1000;
-        if ((now_ms - last_print_ms) >= 50) {
-            last_print_ms = now_ms;
-            float raw_deg0 = sensor0.getSensorAngle() * 180.0f / (float)M_PI;
-            float raw_deg1 = sensor1.getSensorAngle() * 180.0f / (float)M_PI;
-
-            /* ── Magnetic field flags ─────────────────────── */
-            const char *mag0 = "OK";
-            if (sensor0.isMagTooStrong()) mag0 = "HI";
-            if (sensor0.isMagTooWeak())   mag0 = "LO";
-            if (sensor0.isMagTooStrong() && sensor0.isMagTooWeak()) mag0 = "??";
-
-            const char *mag1 = "OK";
-            if (sensor1.isMagTooStrong()) mag1 = "HI";
-            if (sensor1.isMagTooWeak())   mag1 = "LO";
-            if (sensor1.isMagTooStrong() && sensor1.isMagTooWeak()) mag1 = "??";
-
-            /* Suppressed: encoder debug log */
-        }
 
         vTaskDelay(pdMS_TO_TICKS(1));
     }
@@ -289,7 +327,16 @@ extern "C" void app_main(void)
 {
     /* ── Suppress non-encoder log output ───────────────── */
     esp_log_level_set("*", ESP_LOG_WARN);
-    esp_log_level_set(TAG, ESP_LOG_INFO);  /* allow only FOC tag INFO */
+    esp_log_level_set("FOC", ESP_LOG_INFO);
+    esp_log_level_set("MOTOR_CTRL", ESP_LOG_INFO);  /* calibration logs */
+
+    /* ── NVS — persist calibration across reboots ──────── */
+    esp_err_t nvs_err = nvs_flash_init();
+    if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES ||
+        nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        nvs_flash_erase();
+        nvs_flash_init();
+    }
 
     Serial.begin(115200);  /* needed for Commander input */
 
@@ -337,31 +384,13 @@ extern "C" void app_main(void)
     motor0.torque_controller = TorqueControlType::voltage;
     motor0.voltage_limit = 4.5;
     motor0.voltage_sensor_align = 0.8;
-
-    /* ── Velocity LPF: filters encoder differentiation noise
-     *     so the damping term acts on real mechanical velocity,
-     *     not sensor jitter.  5 ms time constant at 1 kHz loop. */
     motor0.LPF_velocity.Tf = 0.0015f;
 
     motor0.init();
     motor0.initFOC();
-
-    /* ── Re-assert voltage mode: initFOC may reset defaults.
-     *     This prevents the Commander 'ATC2' from switching
-     *     to foc_current (which needs linked current_sense). */
     motor0.torque_controller = TorqueControlType::voltage;
 
-    /* Auto‑calibrate zero: after initFOC the motor shaft rests at its
-     * electrical zero.  Read the actual shaft angle and use it as the
-     * reference so region centers align with physical knob positions. */
-    vTaskDelay(pdMS_TO_TICKS(500));  /* let the shaft settle */
-    s_angle_offset = motor0.shaft_angle;
-
-    /* ── Motor 1 — DJ mixer disc (torque mode, damped flywheel)
-     *  Phase 1.2: Changed from velocity mode (continuous spin) to
-     *  torque mode with damping — feels like a weighted flywheel.
-     *  User can push/spin it but it slows down from friction.
-     * ───────────────────────────────────────────────────── */
+    /* ── Motor 1 ─────────────────────────────────── */
     motor1.linkSensor(&sensor1);
     motor1.linkDriver(&driver1);
     motor1.foc_modulation = FOCModulationType::SpaceVectorPWM;
@@ -374,10 +403,34 @@ extern "C" void app_main(void)
     motor1.init();
     motor1.initFOC();
     motor1.torque_controller = TorqueControlType::voltage;
+    motor1.target = 0.0f;
 
-    /* Zero torque = free but damped; external torque commands
-     * from Board A (via CMD_SET_MOTOR_TORQUE) will add
-     * programmable haptic effects per mode. */
+    /* ── Zero-point calibration (per‑knob) ────────── */
+    vTaskDelay(pdMS_TO_TICKS(500));  /* let the shaft settle */
+
+    /* Try loading saved calibration from NVS */
+    bool loaded = false;
+    nvs_handle_t nvs_h;
+    if (nvs_open("motor_cal", NVS_READONLY, &nvs_h) == ESP_OK) {
+        int32_t m0_raw, m1_raw;
+        if (nvs_get_i32(nvs_h, "offset_m0", &m0_raw) == ESP_OK &&
+            nvs_get_i32(nvs_h, "offset_m1", &m1_raw) == ESP_OK) {
+            s_angle_offset[0] = *(float *)&m0_raw;
+            s_angle_offset[1] = *(float *)&m1_raw;
+            loaded = true;
+            ESP_LOGI(TAG, "NVS: loaded calibration M0=%.2f° M1=%.2f°",
+                     (double)(s_angle_offset[0] * 180.0f / M_PI),
+                     (double)(s_angle_offset[1] * 180.0f / M_PI));
+        }
+        nvs_close(nvs_h);
+    }
+    if (!loaded) {
+        s_angle_offset[0] = motor0.shaft_angle;
+        s_angle_offset[1] = motor1.shaft_angle;
+        ESP_LOGI(TAG, "NVS: no saved cal — using power-on position");
+    }
+
+    /* Zero torque at idle; haptic tasks override per mode. */
     motor1.target = 0.0f;
 
     /* ── Commander — serial command interface
@@ -393,13 +446,18 @@ extern "C" void app_main(void)
     /* Zero‑point calibration — send 'Z' to lock current angle as center */
     command.add(
         'Z', [](char *) {
-            s_angle_offset = motor0.shaft_angle;
+            s_angle_offset[0] = motor0.shaft_angle;
+            s_angle_offset[1] = motor1.shaft_angle;
         }, (char *)"calibrate zero");
 
     xTaskCreatePinnedToCore(motor0_knob_task, "motor0_knob",
                             4096, NULL, 5, NULL, 0);
     xTaskCreatePinnedToCore(motor1_disc_task, "motor1_disc",
                             4096, NULL, 5, NULL, 1);
+
+    /* ── Snap both motors to calibrated zero on startup ── */
+    vTaskDelay(pdMS_TO_TICKS(100));  /* let motor tasks start */
+    motor_control_snap_both_to_zero();
 
     /* ── Send initial octave (0) to Board A on startup ──── */
     {
