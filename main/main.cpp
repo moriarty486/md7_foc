@@ -49,26 +49,26 @@ static const char *TAG = "FOC";
 /* ── Knob state ────────────────────────────────────────────────── */
 static int8_t   s_last_octave   = 0;
 static uint32_t s_last_send_ms  = 0;
-static float    s_angle_offset  = 0.0f;  /* zero‑point calibration   */
+float   s_angle_offset  = 0.0f;  /* zero‑point calibration (non-static for motor_control_b.cpp) */
 
 /* ── Sensor 0 — MT6701QT SSI on SPI2_HOST (CLK=IO18, DO=IO19, CSN=IO21) ── */
-static MT6701SSI sensor0((gpio_num_t)PIN_M0_ENCODER_CSN,
+MT6701SSI sensor0((gpio_num_t)PIN_M0_ENCODER_CSN,
                           (gpio_num_t)PIN_M0_ENCODER_SCL,
                           (gpio_num_t)PIN_M0_ENCODER_SDA,
                           SPI2_HOST);
 
 /* ── Sensor 1 — MT6701QT SSI on SPI3_HOST (CLK=IO5,  DO=IO23, CSN=IO22) ── */
-static MT6701SSI sensor1((gpio_num_t)PIN_M1_ENCODER_CSN,
+MT6701SSI sensor1((gpio_num_t)PIN_M1_ENCODER_CSN,
                           (gpio_num_t)PIN_M1_ENCODER_SCL,
                           (gpio_num_t)PIN_M1_ENCODER_SDA,
                           SPI3_HOST);
 
 /* ── Motor 0 — Detent knob (torque mode) ────────────────────────── */
-static BLDCMotor motor0(7);                    /* pole-pair count */
+BLDCMotor motor0(7);                    /* pole-pair count */
 static BLDCDriver3PWM driver0(32, 33, 25);     /* phA, phB, phC — MCPWM group 0 */
 
 /* ── Motor 1 — DJ mixer disc (velocity mode) ─────────────────────── */
-static BLDCMotor motor1(7);                    /* pole-pair count */
+BLDCMotor motor1(7);                    /* pole-pair count */
 static BLDCDriver3PWM driver1(26, 27, 14);     /* phA, phB, phC — MCPWM group 1 */
 
 /* ─────────────────────────────────────────────────────────────────
@@ -108,17 +108,28 @@ static void motor0_knob_task(void *arg)
         if (a >  (float)M_PI) a -= 2.0f * (float)M_PI;
         if (a < -(float)M_PI) a += 2.0f * (float)M_PI;
 
-        /* ── Determine current octave region ─────────────
-         *   5 equal regions, 72° each.
-         *   raw = -2..+2  →  octave = raw+1  (-1..+3)    */
+        /* ── Determine current octave region with hysteresis ──
+         *   Use raw region + hysteresis to prevent boundary noise.
+         *   Hysteresis: must move 3° past boundary to switch.     */
         int raw = (int)roundf(a / KNOB_STEP_RAD);
         if (raw < -2) raw = -2;
         if (raw >  2) raw =  2;
-        int8_t new_oct = (int8_t)(raw + 1);
+
+        /* ── Compute region center for both spring and hysteresis ── */
+        float region_center  = (float)raw * KNOB_STEP_RAD;
+
+        /* Hysteresis: within 3° of boundary → keep previous octave */
+        float dist_from_center = a - region_center;
+        bool near_boundary = (fabsf(dist_from_center) > (KNOB_STEP_RAD * 0.5f - 0.052f));
+        int8_t new_oct;
+        if (!near_boundary) {
+            new_oct = (int8_t)(raw + 1);
+        } else {
+            new_oct = current_octave;  /* stay in current region */
+        }
 
         /* ── Linear spring — pulls toward region center ──
          *   Centers at raw·step: -144°, -72°, 0°, +72°, +144°    */
-        float region_center  = (float)raw * KNOB_STEP_RAD;
         float error          = a - region_center;
         float spring_torque  = -KNOB_SPRING_STRENGTH * error;
 
@@ -158,21 +169,43 @@ static void motor0_knob_task(void *arg)
         motor0.target = torque;
         motor0.move();
 
-        /* ── Send on change + periodic re‑send ────────── */
+        /* ── Update octave with hysteresis + debounce ─── */
         uint32_t now_ms = esp_timer_get_time() / 1000;
 
         if (new_oct != current_octave) {
-            current_octave = new_oct;
-            s_last_octave  = new_oct;
-            s_last_send_ms = now_ms;
+            static int8_t  s_debounce_oct = -99;
+            static uint32_t s_debounce_ms  = 0;
 
-            uint8_t payload = (uint8_t)new_oct;
-            uart_comm_b_send_command(CMD_OCTAVE_SHIFT, &payload, 1);
-        } else if ((now_ms - s_last_send_ms) >= KNOB_RESEND_MS) {
-            /* Periodic re‑send while stable */
-            s_last_send_ms = now_ms;
-            uint8_t payload = (uint8_t)s_last_octave;
-            uart_comm_b_send_command(CMD_OCTAVE_SHIFT, &payload, 1);
+            if (new_oct != s_debounce_oct) {
+                s_debounce_oct = new_oct;
+                s_debounce_ms  = now_ms;
+            } else if ((now_ms - s_debounce_ms) >= 80) {
+                current_octave = new_oct;
+                s_last_octave  = new_oct;
+                s_debounce_oct = -99;
+            }
+        }
+
+        /* ── Periodic status packet: both angles + octave every 80ms ─── */
+        static uint32_t s_last_status_ms = 0;
+        if ((now_ms - s_last_status_ms) >= 80) {
+            s_last_status_ms = now_ms;
+
+            /* Read normalized calibrated angles, force to [0,360) */
+            float m0_deg = a * 180.0f / (float)M_PI;
+            if (m0_deg < 0.0f) m0_deg += 360.0f;
+            float m1_raw = motor1.shaft_angle * 180.0f / (float)M_PI;
+            float m1_deg = fmodf(m1_raw, 360.0f);
+            if (m1_deg < 0.0f) m1_deg += 360.0f;
+            uint16_t a0 = (uint16_t)(m0_deg * 100.0f);
+            uint16_t a1 = (uint16_t)(m1_deg * 100.0f);
+
+            uint8_t payload[5] = {
+                (uint8_t)(a0 >> 8), (uint8_t)(a0 & 0xFF),
+                (uint8_t)(a1 >> 8), (uint8_t)(a1 & 0xFF),
+                (uint8_t)current_octave
+            };
+            uart_comm_b_send_command(CMD_MOTOR_STATUS, payload, 5);
         }
 
         vTaskDelayUntil(&last_wake, period);
@@ -181,15 +214,31 @@ static void motor0_knob_task(void *arg)
 
 /* ─────────────────────────────────────────────────────────────────
  *  Motor 1 task — DJ mixer‑style disc (velocity control)
+ *
+ *  Phase 1.2: Applies velocity damping so the disc feels like
+ *  a heavy knob, not a free-spinning flywheel.  Detent clicks
+ *  are not yet implemented (requires per-mode haptic logic).
  * ───────────────────────────────────────────────────────────────── */
 static void motor1_disc_task(void *arg)
 {
     (void)arg;
 
     uint32_t last_print_ms = 0;
+    #define DISC_DAMPING  0.8f   /* V/(rad/s) — moderate flywheel friction */
+    #define DISC_DEADBAND 0.6f   /* rad/s — below this, zero torque (silence) */
 
     for (;;) {
         motor1.loopFOC();
+
+        /* Velocity damping with deadband: below threshold, zero torque
+         * to prevent encoder-noise-driven vibration at rest. */
+        float vel = motor1.shaft_velocity;
+        if (fabsf(vel) < DISC_DEADBAND) {
+            motor1.target = 0.0f;
+        } else {
+            motor1.target = -DISC_DAMPING * vel;
+        }
+
         motor1.move();
 
         /* ── Print encoder angle + mag field status (every 50 ms) ── */
@@ -210,9 +259,7 @@ static void motor1_disc_task(void *arg)
             if (sensor1.isMagTooWeak())   mag1 = "LO";
             if (sensor1.isMagTooStrong() && sensor1.isMagTooWeak()) mag1 = "??";
 
-            ESP_LOGI(TAG, "MT6701 Encoder: M0=%.1f° mag=%s  M1=%.1f° mag=%s",
-                     (double)raw_deg0, mag0,
-                     (double)raw_deg1, mag1);
+            /* Suppressed: encoder debug log */
         }
 
         vTaskDelay(pdMS_TO_TICKS(1));
@@ -294,22 +341,28 @@ extern "C" void app_main(void)
     vTaskDelay(pdMS_TO_TICKS(500));  /* let the shaft settle */
     s_angle_offset = motor0.shaft_angle;
 
-    /* ── Motor 1 — DJ mixer disc (velocity control)
+    /* ── Motor 1 — DJ mixer disc (torque mode, damped flywheel)
+     *  Phase 1.2: Changed from velocity mode (continuous spin) to
+     *  torque mode with damping — feels like a weighted flywheel.
+     *  User can push/spin it but it slows down from friction.
      * ───────────────────────────────────────────────────── */
     motor1.linkSensor(&sensor1);
     motor1.linkDriver(&driver1);
     motor1.foc_modulation = FOCModulationType::SpaceVectorPWM;
-    motor1.controller = MotionControlType::velocity;
-
-    motor1.PID_velocity.P = 0.02f;
-    motor1.PID_velocity.I = 4.0f;
+    motor1.controller = MotionControlType::torque;
+    motor1.torque_controller = TorqueControlType::voltage;
     motor1.voltage_limit = 4.5;
     motor1.voltage_sensor_align = 0.8;
-    motor1.LPF_velocity.Tf = 0.00f;
+    motor1.LPF_velocity.Tf = 0.005f;
 
     motor1.init();
     motor1.initFOC();
-    motor1.target = 5;
+    motor1.torque_controller = TorqueControlType::voltage;
+
+    /* Zero torque = free but damped; external torque commands
+     * from Board A (via CMD_SET_MOTOR_TORQUE) will add
+     * programmable haptic effects per mode. */
+    motor1.target = 0.0f;
 
     /* ── Commander — serial command interface
      *    A → motor 0 (knob),  B → motor 1 (disc)

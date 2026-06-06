@@ -14,6 +14,7 @@
 
 #include "uart_comm_b.h"
 #include "i2c_protocol.h"
+#include "motor_control_b.h"
 #include "pin_config_b.h"
 #include "driver/uart.h"
 #include "driver/gpio.h"
@@ -100,31 +101,55 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
             uint8_t  motor = data[0];
             uint16_t angle = (uint16_t)((data[1] << 8) | data[2]);
             ESP_LOGI(TAG, "SET_ANGLE motor=%u angle=%u", motor, angle);
+            /* Phase 2+: position control — for now, log only */
             break;
         }
         case CMD_READ_MOTOR_ANGLE: {
             uint8_t motor = data[0];
-            ESP_LOGI(TAG, "READ_ANGLE motor=%u", motor);
-
-            /* Respond with fake angle (0° for now — Phase 3 fills real values) */
-            uint8_t resp[2] = { 0x00, 0x00 };
+            float deg = motor_control_get_angle_deg(motor);
+            uint16_t angle_raw = (uint16_t)(deg * 100.0f);  /* 0.01° resolution */
+            uint8_t resp[2] = {
+                (uint8_t)((angle_raw >> 8) & 0xFF),
+                (uint8_t)(angle_raw & 0xFF)
+            };
+            ESP_LOGI(TAG, "READ_ANGLE motor=%u → %.1f°", motor, (double)deg);
             uart_comm_b_send_response(cmd, resp, sizeof(resp));
             break;
         }
-        case CMD_SET_MOTOR_MODE:
-            ESP_LOGI(TAG, "SET_MODE motor=%u mode=%u", data[0], data[1]);
+        case CMD_SET_MOTOR_MODE: {
+            uint8_t motor = data[0];
+            motor_mode_t mode = (motor_mode_t)data[1];
+            ESP_LOGI(TAG, "SET_MODE motor=%u mode=%u", motor, (unsigned)mode);
+            motor_control_set_mode(motor, mode);
             break;
-        case CMD_SET_MOTOR_TORQUE:
-            ESP_LOGI(TAG, "SET_TORQUE motor=%u torque=%u", data[0], data[1]);
+        }
+        case CMD_SET_MOTOR_TORQUE: {
+            uint8_t motor = data[0];
+            int8_t torque = (int8_t)data[1];
+            ESP_LOGI(TAG, "SET_TORQUE motor=%u torque=%d%%", motor, torque);
+            motor_control_set_torque(motor, torque);
             break;
-        case CMD_SET_MOTOR_DETENTS:
-            ESP_LOGI(TAG, "SET_DETENTS motor=%u detents=%u", data[0], data[1]);
+        }
+        case CMD_SET_MOTOR_DETENTS: {
+            uint8_t motor = data[0];
+            uint8_t detents = data[1];
+            ESP_LOGI(TAG, "SET_DETENTS motor=%u detents=%u", motor, detents);
+            motor_control_set_detents(motor, detents);
             break;
+        }
         case CMD_READ_BOTH_ANGLES: {
-            ESP_LOGI(TAG, "READ_BOTH_ANGLES");
-
-            /* Respond with fake angles (all zeros for now) */
-            uint8_t resp4[4] = { 0x00, 0x00, 0x00, 0x00 };
+            float m0_deg, m1_deg;
+            motor_control_get_both_angles_deg(&m0_deg, &m1_deg);
+            uint16_t a0 = (uint16_t)(m0_deg * 100.0f);
+            uint16_t a1 = (uint16_t)(m1_deg * 100.0f);
+            uint8_t resp4[4] = {
+                (uint8_t)((a0 >> 8) & 0xFF),
+                (uint8_t)(a0 & 0xFF),
+                (uint8_t)((a1 >> 8) & 0xFF),
+                (uint8_t)(a1 & 0xFF)
+            };
+            ESP_LOGI(TAG, "READ_BOTH_ANGLES → M0=%.1f° M1=%.1f°",
+                     (double)m0_deg, (double)m1_deg);
             uart_comm_b_send_response(cmd, resp4, sizeof(resp4));
             break;
         }
