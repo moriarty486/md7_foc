@@ -23,6 +23,7 @@
 #include "freertos/task.h"
 #include "uart_comm_b.h"
 #include "i2c_protocol.h"
+#include "motor_control_b.h"
 #include "mt6701_ssi.h"
 #include "pin_config_b.h"
 #include <math.h>
@@ -109,18 +110,21 @@ static void motor0_knob_task(void *arg)
         if (a < -(float)M_PI) a += 2.0f * (float)M_PI;
 
         /* ── Determine current octave region with hysteresis ──
-         *   Use raw region + hysteresis to prevent boundary noise.
-         *   Hysteresis: must move 3° past boundary to switch.     */
-        int raw = (int)roundf(a / KNOB_STEP_RAD);
-        if (raw < -2) raw = -2;
-        if (raw >  2) raw =  2;
+         *   Dynamic detent count from motor_control_b.cpp.
+         *   Step size = 360° / detents.                           */
+        float step_rad = (2.0f * (float)M_PI) / (float)s_detents[0];
+        int raw = (int)roundf(a / step_rad);
+        /* Clamp to valid notch range based on actual detent count */
+        int half_det = (int)s_detents[0] / 2;
+        if (raw < -half_det) raw = -half_det;
+        if (raw >  half_det) raw =  half_det;
 
         /* ── Compute region center for both spring and hysteresis ── */
-        float region_center  = (float)raw * KNOB_STEP_RAD;
+        float region_center  = (float)raw * step_rad;
 
         /* Hysteresis: within 3° of boundary → keep previous octave */
         float dist_from_center = a - region_center;
-        bool near_boundary = (fabsf(dist_from_center) > (KNOB_STEP_RAD * 0.5f - 0.052f));
+        bool near_boundary = (fabsf(dist_from_center) > (step_rad * 0.5f - 0.052f));
         int8_t new_oct;
         if (!near_boundary) {
             new_oct = (int8_t)(raw + 1);
@@ -145,15 +149,11 @@ static void motor0_knob_task(void *arg)
             }
         }
 
-        /* ── Detent notches at boundaries BETWEEN regions ─
-         *   Boundaries sit midway between adjacent centers:
-         *   (i + 0.5)·KNOB_STEP_RAD for i = -2 … 1.
-         *   sin(π·dist/width) — pushes AWAY from boundary
-         *   on both sides, toward the nearest region center.
-         *   Works WITH the spring, not against it.          */
+        /* ── Detent notches at boundaries between regions ── */
         float notch_torque = 0.0f;
-        for (int i = -2; i <= 1; i++) {
-            float boundary = ((float)i + 0.5f) * KNOB_STEP_RAD;
+        int detents = (int)s_detents[0];
+        for (int i = 0; i < detents; i++) {
+            float boundary = ((float)i + 0.5f) * step_rad;
             float dist     = a - boundary;
             if (fabsf(dist) < KNOB_NOTCH_WIDTH) {
                 notch_torque += KNOB_NOTCH_STRENGTH
@@ -200,12 +200,28 @@ static void motor0_knob_task(void *arg)
             uint16_t a0 = (uint16_t)(m0_deg * 100.0f);
             uint16_t a1 = (uint16_t)(m1_deg * 100.0f);
 
-            uint8_t payload[5] = {
+            /* Compute notch positions with hysteresis — only change when
+             * the angle is clearly past midpoint, not at the exact boundary.
+             * This matches the physical detent click feel. */
+            int m0_det = (int)s_detents[0];
+            int m1_det = (int)s_detents[1];
+            float m0_step = 360.0f / (float)m0_det;
+            float m1_step = 360.0f / (float)m1_det;
+            /* Use roundf to snap to nearest notch center, not floor at boundary */
+            int m0_notch_raw = (int)roundf(m0_deg / m0_step) % m0_det;
+            int m1_notch_raw = (int)roundf(m1_deg / m1_step) % m1_det;
+            if (m0_notch_raw < 0) m0_notch_raw += m0_det;
+            if (m1_notch_raw < 0) m1_notch_raw += m1_det;
+            uint8_t m0_notch = (uint8_t)m0_notch_raw;
+            uint8_t m1_notch = (uint8_t)m1_notch_raw;
+
+            uint8_t payload[7] = {
                 (uint8_t)(a0 >> 8), (uint8_t)(a0 & 0xFF),
                 (uint8_t)(a1 >> 8), (uint8_t)(a1 & 0xFF),
-                (uint8_t)current_octave
+                (uint8_t)current_octave,
+                m0_notch, m1_notch
             };
-            uart_comm_b_send_command(CMD_MOTOR_STATUS, payload, 5);
+            uart_comm_b_send_command(CMD_MOTOR_STATUS, payload, 7);
         }
 
         vTaskDelayUntil(&last_wake, period);

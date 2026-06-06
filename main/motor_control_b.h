@@ -34,6 +34,9 @@ void motor_control_estop(void);
 /** Get the current motor mode for a motor. */
 motor_mode_t motor_control_get_mode(uint8_t motor_idx);
 
+/** Access current detent count for haptic loop. */
+extern uint8_t s_detents[2];
+
 #ifdef __cplusplus
 }
 #endif

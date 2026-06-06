@@ -27,7 +27,7 @@ static motor_mode_t s_mode[2] = {
     MOTOR_MODE_DETENT,     /* motor 0: default detent knob */
     MOTOR_MODE_FREE_SPIN   /* motor 1: default free-spin disc */
 };
-static uint8_t      s_detents[2] = { 5, 5 };  /* default detent count */
+uint8_t      s_detents[2] = { 5, 5 };  /* default detent count (extern for haptic loop) */
 
 /* ─────────────────────────────────────────────────
  *  Motor mode switching

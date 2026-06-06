@@ -133,8 +133,11 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
         case CMD_SET_MOTOR_DETENTS: {
             uint8_t motor = data[0];
             uint8_t detents = data[1];
-            ESP_LOGI(TAG, "SET_DETENTS motor=%u detents=%u", motor, detents);
+            ESP_LOGW(TAG, "!!! SET_DETENTS motor=%u detents=%u (was %u) !!!",
+                     motor, detents, s_detents[motor]);
             motor_control_set_detents(motor, detents);
+            ESP_LOGW(TAG, "!!! DETENTS now: M0=%u M1=%u !!!",
+                     s_detents[0], s_detents[1]);
             break;
         }
         case CMD_READ_BOTH_ANGLES: {
