@@ -304,8 +304,33 @@ static void motor1_disc_task(void *arg)
 
             float torque = spring_torque + notch_torque - KNOB_DAMPING * velocity;
             motor1.target = torque;
+        } else if (motor_control_get_mode(1) == MOTOR_MODE_SPRING_RETURN) {
+            /* ── Spring-return to zero ───────────────────
+             *  Torque proportional to angular displacement
+             *  from calibrated zero, plus velocity damping.
+             *  Used for mod wheels and split-zone knobs.   */
+            float raw_angle = motor1.shaft_angle;
+            float angle     = raw_angle - s_angle_offset[1];
+            float velocity  = motor1.shaft_velocity;
+            #define SPRING_RETURN_K   1.5f   /* spring stiffness (N·m/rad) */
+            #define SPRING_RETURN_D   0.6f   /* damping (N·m·s/rad) */
+
+            /* Normalise angle to [-PI, PI] */
+            float a = fmodf(angle, 2.0f * (float)M_PI);
+            if (a >  (float)M_PI) a -= 2.0f * (float)M_PI;
+            if (a < -(float)M_PI) a += 2.0f * (float)M_PI;
+
+            /* Spring torque toward zero */
+            float torque = -SPRING_RETURN_K * a - SPRING_RETURN_D * velocity;
+
+            /* Anti-stiction: if near zero and slow, fully stop */
+            if (fabsf(a) < 0.03f && fabsf(velocity) < 0.3f) {
+                torque = 0.0f;
+            }
+
+            motor1.target = torque;
         } else {
-            /* END_STOP / SPRING_RETURN fallback: velocity damping */
+            /* END_STOP fallback: velocity damping */
             float vel = motor1.shaft_velocity;
             if (fabsf(vel) < DISC_DEADBAND) {
                 motor1.target = 0.0f;

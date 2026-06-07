@@ -35,6 +35,7 @@ void motor_control_estop(void);
 void motor_control_calibrate_zero(void);
 
 /** Snap both motors to angle 0 without changing calibration offset. */
+void motor_control_snap_to_zero(uint8_t motor_mask);  /* 0x01=M0, 0x02=M1, 0x03=both */
 void motor_control_snap_both_to_zero(void);
 
 /** Get the current motor mode for a motor. */

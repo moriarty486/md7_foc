@@ -60,8 +60,9 @@ void motor_control_set_mode(uint8_t motor_idx, motor_mode_t mode)
         ESP_LOGI(TAG, "Motor %u → FREE_SPIN (zero torque)", motor_idx);
         break;
     case MOTOR_MODE_SPRING_RETURN:
-        m->controller = MotionControlType::angle;
-        ESP_LOGI(TAG, "Motor %u → SPRING_RETURN (angle control)", motor_idx);
+        m->controller = MotionControlType::torque;
+        m->torque_controller = TorqueControlType::voltage;
+        ESP_LOGI(TAG, "Motor %u → SPRING_RETURN (torque control)", motor_idx);
         break;
     case MOTOR_MODE_END_STOP:
         m->controller = MotionControlType::torque;
@@ -101,7 +102,7 @@ void motor_control_set_torque(uint8_t motor_idx, int8_t torque_pct)
  * ───────────────────────────────────────────────── */
 void motor_control_set_detents(uint8_t motor_idx, uint8_t detents)
 {
-    if (motor_idx > 1 || detents < 1 || detents > 32) return;
+    if (motor_idx > 1 || detents < 1 || detents > 128) return;
     s_detents[motor_idx] = detents;
     ESP_LOGI(TAG, "Motor %u detents: %u", motor_idx, detents);
 }
@@ -133,33 +134,39 @@ void motor_control_get_both_angles_deg(float *m0_deg, float *m1_deg)
 }
 
 /* ─────────────────────────────────────────────────
- *  Snap both motors to zero (shortest path to calibrated zero)
+ *  Snap specified motor(s) to zero (shortest path)
+ *  mask: 0x01=M0, 0x02=M1, 0x03=both
  * ───────────────────────────────────────────────── */
-void motor_control_snap_both_to_zero(void)
+void motor_control_snap_to_zero(uint8_t mask)
 {
     motor_mode_t prev_mode[2];
     prev_mode[0] = s_mode[0];
     prev_mode[1] = s_mode[1];
 
     BLDCMotor *motors[2] = { &motor0, &motor1 };
+    float prev_angles[2] = {
+        motor_control_get_angle_deg(0),
+        motor_control_get_angle_deg(1)
+    };
+
     for (int i = 0; i < 2; i++) {
-        /* Compute shortest-path target: current raw angle nearest to
-         * s_angle_offset[i] (mod 2π).  This avoids multi-turn spins. */
+        if (!(mask & (1 << i))) continue;  /* skip this motor */
         float raw    = motors[i]->shaft_angle;
-        float offset = s_angle_offset[i];               /* [0, 2π) */
+        float offset = s_angle_offset[i];
         float raw_mod = fmodf(raw, 2.0f * (float)M_PI);
         if (raw_mod < 0.0f) raw_mod += 2.0f * (float)M_PI;
         float diff = offset - raw_mod;
         if (diff >  (float)M_PI) diff -= 2.0f * (float)M_PI;
         if (diff < -(float)M_PI) diff += 2.0f * (float)M_PI;
         motors[i]->controller = MotionControlType::angle;
-        motors[i]->target = raw + diff;  /* shortest path, same mod-2π as offset */
+        motors[i]->target = raw + diff;
     }
 
-    vTaskDelay(pdMS_TO_TICKS(800));  /* wait for both motors to settle */
+    vTaskDelay(pdMS_TO_TICKS(800));
 
-    /* Restore previous modes */
+    /* Restore previous modes (only for snapped motors, but harmless for all) */
     for (int i = 0; i < 2; i++) {
+        if (!(mask & (1 << i))) continue;
         switch (prev_mode[i]) {
         case MOTOR_MODE_DETENT:
             motors[i]->controller = MotionControlType::torque;
@@ -171,20 +178,26 @@ void motor_control_snap_both_to_zero(void)
             motors[i]->target = 0.0f;
             break;
         case MOTOR_MODE_SPRING_RETURN:
-            motors[i]->controller = MotionControlType::angle;
+            motors[i]->controller = MotionControlType::torque;
+            motors[i]->torque_controller = TorqueControlType::voltage;
             break;
         default:
             motors[i]->controller = MotionControlType::torque;
             motors[i]->torque_controller = TorqueControlType::voltage;
             break;
         }
+        s_mode[i] = prev_mode[i];
     }
-    s_mode[0] = prev_mode[0];
-    s_mode[1] = prev_mode[1];
-    ESP_LOGI(TAG, "Snap both to zero: M0→%.2f° M1→%.2f° (modes M0=%d M1=%d)",
-             (double)(s_angle_offset[0] * 180.0f / M_PI),
-             (double)(s_angle_offset[1] * 180.0f / M_PI),
-             (int)prev_mode[0], (int)prev_mode[1]);
+    ESP_LOGI(TAG, "Snap to zero mask=0x%02X: M0 %.2f°→0  M1 %.2f°→0",
+             mask, (double)prev_angles[0], (double)prev_angles[1]);
+}
+
+/* ─────────────────────────────────────────────────
+ *  Snap both motors to zero (legacy wrapper)
+ * ───────────────────────────────────────────────── */
+void motor_control_snap_both_to_zero(void)
+{
+    motor_control_snap_to_zero(0x03);
 }
 
 /* ─────────────────────────────────────────────────

@@ -75,7 +75,7 @@ static const cmd_info_t s_cmd_table[] = {
     {CMD_READ_BOTH_ANGLES,  1},   /* CMD only */
     {CMD_OCTAVE_SHIFT,      2},   /* CMD + octave (signed int8) */
     {CMD_CALIBRATE_ZERO,    1},   /* CMD only */
-    {CMD_SNAP_TO_ZERO,      1},   /* CMD only */
+    {CMD_SNAP_TO_ZERO,      2},   /* CMD + motor_mask */
     {CMD_PING,              1},   /* CMD only */
 };
 
@@ -163,10 +163,12 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
             ESP_LOGW(TAG, "!!! CMD_CALIBRATE_ZERO (0x18) received !!!");
             motor_control_calibrate_zero();
             break;
-        case CMD_SNAP_TO_ZERO:
-            ESP_LOGW(TAG, "!!! CMD_SNAP_TO_ZERO (0x19) received !!!");
-            motor_control_snap_both_to_zero();
+        case CMD_SNAP_TO_ZERO: {
+            uint8_t mask = data[0];
+            ESP_LOGW(TAG, "!!! CMD_SNAP_TO_ZERO mask=0x%02X !!!", mask);
+            motor_control_snap_to_zero(mask);
             break;
+        }
         default:
             break;
         }
@@ -305,9 +307,6 @@ esp_err_t uart_comm_b_init(uint32_t baud_rate)
     /* TX floating (driven by UART), RX pulled UP to hold idle HIGH */
     gpio_set_pull_mode((gpio_num_t)UART_TX_PIN, GPIO_FLOATING);
     gpio_set_pull_mode((gpio_num_t)UART_RX_PIN, GPIO_PULLUP_ONLY);
-
-    /* Max drive strength on TX for clean edges into Board A */
-    gpio_set_drive_capability((gpio_num_t)UART_TX_PIN, GPIO_DRIVE_CAP_MAX);
 
     err = uart_driver_install(UART_PORT, UART_BUF_SIZE, UART_BUF_SIZE,
                                0, NULL, 0);
