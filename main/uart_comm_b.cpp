@@ -160,11 +160,11 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
             break;
         }
         case CMD_CALIBRATE_ZERO:
-            ESP_LOGI(TAG, "CALIBRATE_ZERO received");
+            ESP_LOGW(TAG, "!!! CMD_CALIBRATE_ZERO (0x18) received !!!");
             motor_control_calibrate_zero();
             break;
         case CMD_SNAP_TO_ZERO:
-            ESP_LOGI(TAG, "SNAP_TO_ZERO received — moving both motors to 0");
+            ESP_LOGW(TAG, "!!! CMD_SNAP_TO_ZERO (0x19) received !!!");
             motor_control_snap_both_to_zero();
             break;
         default:

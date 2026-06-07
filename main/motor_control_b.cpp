@@ -133,7 +133,7 @@ void motor_control_get_both_angles_deg(float *m0_deg, float *m1_deg)
 }
 
 /* ─────────────────────────────────────────────────
- *  Snap both motors to zero (no calibration change)
+ *  Snap both motors to zero (shortest path to calibrated zero)
  * ───────────────────────────────────────────────── */
 void motor_control_snap_both_to_zero(void)
 {
@@ -141,16 +141,24 @@ void motor_control_snap_both_to_zero(void)
     prev_mode[0] = s_mode[0];
     prev_mode[1] = s_mode[1];
 
-    /* Switch both motors to angle control, target = calibrated zero */
-    motor0.controller = MotionControlType::angle;
-    motor0.target = s_angle_offset[0];
-    motor1.controller = MotionControlType::angle;
-    motor1.target = s_angle_offset[1];
+    BLDCMotor *motors[2] = { &motor0, &motor1 };
+    for (int i = 0; i < 2; i++) {
+        /* Compute shortest-path target: current raw angle nearest to
+         * s_angle_offset[i] (mod 2π).  This avoids multi-turn spins. */
+        float raw    = motors[i]->shaft_angle;
+        float offset = s_angle_offset[i];               /* [0, 2π) */
+        float raw_mod = fmodf(raw, 2.0f * (float)M_PI);
+        if (raw_mod < 0.0f) raw_mod += 2.0f * (float)M_PI;
+        float diff = offset - raw_mod;
+        if (diff >  (float)M_PI) diff -= 2.0f * (float)M_PI;
+        if (diff < -(float)M_PI) diff += 2.0f * (float)M_PI;
+        motors[i]->controller = MotionControlType::angle;
+        motors[i]->target = raw + diff;  /* shortest path, same mod-2π as offset */
+    }
 
     vTaskDelay(pdMS_TO_TICKS(800));  /* wait for both motors to settle */
 
     /* Restore previous modes */
-    BLDCMotor *motors[2] = { &motor0, &motor1 };
     for (int i = 0; i < 2; i++) {
         switch (prev_mode[i]) {
         case MOTOR_MODE_DETENT:
@@ -184,47 +192,40 @@ void motor_control_snap_both_to_zero(void)
  * ───────────────────────────────────────────────── */
 void motor_control_calibrate_zero(void)
 {
-    /* Read current raw angles before saving */
-    float m0_raw_deg = motor0.shaft_angle * 180.0f / (float)M_PI;
-    float m1_raw_deg = motor1.shaft_angle * 180.0f / (float)M_PI;
+    /* Read current raw angles and normalise to [0, 2π) */
+    float m0_raw = motor0.shaft_angle;
+    float m1_raw = motor1.shaft_angle;
+    s_angle_offset[0] = fmodf(m0_raw, 2.0f * (float)M_PI);
+    if (s_angle_offset[0] < 0.0f) s_angle_offset[0] += 2.0f * (float)M_PI;
+    s_angle_offset[1] = fmodf(m1_raw, 2.0f * (float)M_PI);
+    if (s_angle_offset[1] < 0.0f) s_angle_offset[1] += 2.0f * (float)M_PI;
 
-    /* Save current raw angles as the new zero-point for both motors */
-    s_angle_offset[0] = motor0.shaft_angle;
-    s_angle_offset[1] = motor1.shaft_angle;
     ESP_LOGI(TAG, "=== CALIBRATION SAVE ===");
-    ESP_LOGI(TAG, "  M0 raw=%.2f°  → offset=%.4f rad (%.2f°)",
-             (double)m0_raw_deg, (double)s_angle_offset[0],
+    ESP_LOGI(TAG, "  M0 raw=%.2f°  → norm offset=%.2f°",
+             (double)(m0_raw * 180.0f / M_PI),
              (double)(s_angle_offset[0] * 180.0f / M_PI));
-    ESP_LOGI(TAG, "  M1 raw=%.2f°  → offset=%.4f rad (%.2f°)",
-             (double)m1_raw_deg, (double)s_angle_offset[1],
+    ESP_LOGI(TAG, "  M1 raw=%.2f°  → norm offset=%.2f°",
+             (double)(m1_raw * 180.0f / M_PI),
              (double)(s_angle_offset[1] * 180.0f / M_PI));
 
     /* Persist to NVS */
     nvs_handle_t nvs_h;
     if (nvs_open("motor_cal", NVS_READWRITE, &nvs_h) == ESP_OK) {
-        int32_t m0_raw = *(int32_t *)&s_angle_offset[0];
-        int32_t m1_raw = *(int32_t *)&s_angle_offset[1];
-        nvs_set_i32(nvs_h, "offset_m0", m0_raw);
-        nvs_set_i32(nvs_h, "offset_m1", m1_raw);
+        int32_t m0_nvs = *(int32_t *)&s_angle_offset[0];
+        int32_t m1_nvs = *(int32_t *)&s_angle_offset[1];
+        nvs_set_i32(nvs_h, "offset_m0", m0_nvs);
+        nvs_set_i32(nvs_h, "offset_m1", m1_nvs);
         nvs_commit(nvs_h);
         nvs_close(nvs_h);
         ESP_LOGI(TAG, "  → NVS: stored offsets [M0=%.4f, M1=%.4f] rad",
                  (double)s_angle_offset[0], (double)s_angle_offset[1]);
     }
 
-    /* Snap both motors to the new zero position */
-    motor0.controller = MotionControlType::angle;
-    motor0.target = s_angle_offset[0];
-    motor1.controller = MotionControlType::angle;
-    motor1.target = s_angle_offset[1];
-    vTaskDelay(pdMS_TO_TICKS(800));
+    /* Snap both motors to the new zero (shortest path) */
+    motor_control_snap_both_to_zero();
 
-    /* Restore torque + detent mode */
-    motor0.controller = MotionControlType::torque;
-    motor0.torque_controller = TorqueControlType::voltage;
+    /* Restore torque + detent mode (snap preserved modes, override for cal) */
     s_mode[0] = MOTOR_MODE_DETENT;
-    motor1.controller = MotionControlType::torque;
-    motor1.torque_controller = TorqueControlType::voltage;
     s_mode[1] = MOTOR_MODE_DETENT;
     ESP_LOGI(TAG, "Calibrate: both motors at zero, DETENT restored");
 }

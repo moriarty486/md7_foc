@@ -386,11 +386,6 @@ extern "C" void app_main(void)
     motor0.voltage_sensor_align = 0.8;
     motor0.LPF_velocity.Tf = 0.0015f;
 
-    motor0.init();
-    motor0.initFOC();
-    motor0.torque_controller = TorqueControlType::voltage;
-
-    /* ── Motor 1 ─────────────────────────────────── */
     motor1.linkSensor(&sensor1);
     motor1.linkDriver(&driver1);
     motor1.foc_modulation = FOCModulationType::SpaceVectorPWM;
@@ -400,9 +395,31 @@ extern "C" void app_main(void)
     motor1.voltage_sensor_align = 0.8;
     motor1.LPF_velocity.Tf = 0.005f;
 
-    motor1.init();
-    motor1.initFOC();
-    motor1.torque_controller = TorqueControlType::voltage;
+    /* ── Init both motors in parallel (cuts boot time ~50%) ── */
+    {
+        SemaphoreHandle_t done_sem = xSemaphoreCreateCounting(2, 0);
+        struct motor_init_ctx { BLDCMotor *m; SemaphoreHandle_t sem; };
+        motor_init_ctx ctx0 = { &motor0, done_sem };
+        motor_init_ctx ctx1 = { &motor1, done_sem };
+
+        auto init_task = [](void *arg) {
+            motor_init_ctx *ctx = (motor_init_ctx *)arg;
+            ctx->m->init();
+            ctx->m->initFOC();
+            ctx->m->torque_controller = TorqueControlType::voltage;
+            xSemaphoreGive(ctx->sem);
+            vTaskDelete(NULL);
+        };
+
+        xTaskCreate(init_task, "m0_init", 4096, &ctx0, 6, NULL);
+        xTaskCreate(init_task, "m1_init", 4096, &ctx1, 6, NULL);
+
+        /* Wait for both inits to complete */
+        xSemaphoreTake(done_sem, portMAX_DELAY);
+        xSemaphoreTake(done_sem, portMAX_DELAY);
+        vSemaphoreDelete(done_sem);
+    }
+
     motor1.target = 0.0f;
 
     /* ── Zero-point calibration (per‑knob) ────────── */
@@ -425,8 +442,10 @@ extern "C" void app_main(void)
         nvs_close(nvs_h);
     }
     if (!loaded) {
-        s_angle_offset[0] = motor0.shaft_angle;
-        s_angle_offset[1] = motor1.shaft_angle;
+        s_angle_offset[0] = fmodf(motor0.shaft_angle, 2.0f * (float)M_PI);
+        if (s_angle_offset[0] < 0.0f) s_angle_offset[0] += 2.0f * (float)M_PI;
+        s_angle_offset[1] = fmodf(motor1.shaft_angle, 2.0f * (float)M_PI);
+        if (s_angle_offset[1] < 0.0f) s_angle_offset[1] += 2.0f * (float)M_PI;
         ESP_LOGI(TAG, "NVS: no saved cal — using power-on position");
     }
 
