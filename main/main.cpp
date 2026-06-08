@@ -200,7 +200,7 @@ static void motor0_knob_task(void *arg)
 
         /* ── Periodic status packet: both angles + octave every 80ms ─── */
         static uint32_t s_last_status_ms = 0;
-        if ((now_ms - s_last_status_ms) >= 80) {
+        if ((now_ms - s_last_status_ms) >= 5) {
             s_last_status_ms = now_ms;
 
             /* Read normalized calibrated angles, force to [0,360) */
