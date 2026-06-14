@@ -236,6 +236,28 @@ static void motor0_knob_task(void *arg)
             uart_comm_b_send_command(CMD_MOTOR_STATUS, payload, 7);
         }
 
+        /* ── Periodic magnet field check (every 1 s) ─── */
+        static uint32_t s_last_mag_check_ms = 0;
+        if ((now_ms - s_last_mag_check_ms) >= 1000) {
+            s_last_mag_check_ms = now_ms;
+            uint8_t m0_st = sensor0.getFieldStatus();
+            uint8_t m1_st = sensor1.getFieldStatus();
+            bool m0_strong = sensor0.isMagTooStrong();
+            bool m0_weak   = sensor0.isMagTooWeak();
+            bool m1_strong = sensor1.isMagTooStrong();
+            bool m1_weak   = sensor1.isMagTooWeak();
+
+            if (m0_strong || m0_weak || m1_strong || m1_weak) {
+                ESP_LOGW(TAG, "MAG: M0 st=0x%02X%s%s  M1 st=0x%02X%s%s",
+                     m0_st,
+                     m0_strong ? " HIGH" : "",
+                     m0_weak   ? " LOW"  : "",
+                     m1_st,
+                     m1_strong ? " HIGH" : "",
+                     m1_weak   ? " LOW"  : "");
+            }
+        }
+
         vTaskDelayUntil(&last_wake, period);
     }
 }
@@ -379,6 +401,17 @@ extern "C" void app_main(void)
     /* ── Sensor 1 — MT6701QT SSI (SPI3: CLK=IO5,  DO=IO23, CSN=IO22)
      * ───────────────────────────────────────────────────── */
     sensor1.init();
+
+    /* ── Startup magnet field check ──────────────────── */
+    {
+        uint8_t m0_st = sensor0.getFieldStatus();
+        uint8_t m1_st = sensor1.getFieldStatus();
+        bool m0_ok = !sensor0.isMagTooStrong() && !sensor0.isMagTooWeak();
+        bool m1_ok = !sensor1.isMagTooStrong() && !sensor1.isMagTooWeak();
+        ESP_LOGI(TAG, "MAG INIT: M0 st=0x%02X %s  M1 st=0x%02X %s",
+                 m0_st, m0_ok ? "OK" : (sensor0.isMagTooStrong() ? "HIGH!" : "LOW!"),
+                 m1_st, m1_ok ? "OK" : (sensor1.isMagTooStrong() ? "HIGH!" : "LOW!"));
+    }
 
     /* ── Driver 0 — MCPWM group 0 (pins 32, 33, 25)
      * ───────────────────────────────────────────────────── */
