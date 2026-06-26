@@ -25,6 +25,10 @@
 #include "freertos/task.h"
 #include <string.h>
 
+/* ── Auto-positioning flag from main.cpp ── */
+extern bool s_m0_auto_positioning;
+extern bool s_m0_octave_frozen;
+
 static const char *TAG = "UART_COMM_B";
 
 /* ── UART configuration ──────────────────────────── */
@@ -102,8 +106,16 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
         case CMD_SET_MOTOR_ANGLE: {
             uint8_t  motor = data[0];
             uint16_t angle = (uint16_t)((data[1] << 8) | data[2]);
-            ESP_LOGI(TAG, "SET_ANGLE motor=%u angle=%u", motor, angle);
-            /* Phase 2+: position control — for now, log only */
+            printf("[MOTOR] SET_ANGLE motor=%u angle=%u centideg (%.2f°)\n",
+                   motor, angle, (double)(angle / 100.0f));
+            ESP_LOGI(TAG, "SET_ANGLE motor=%u angle=%u (%.2f°)", motor, angle,
+                     (double)(angle / 100.0f));
+            /* Signal auto-positioning active for M0 */
+            if (motor == 0) {
+                s_m0_auto_positioning = true;
+                s_m0_octave_frozen = true;
+            }
+            motor_control_set_target_angle(motor, angle);
             break;
         }
         case CMD_READ_MOTOR_ANGLE: {

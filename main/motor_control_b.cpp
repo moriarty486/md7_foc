@@ -252,3 +252,32 @@ void motor_control_estop(void)
     motor1.torque_controller = TorqueControlType::voltage;
     ESP_LOGW(TAG, "ESTOP: both motors zeroed");
 }
+
+/* ─────────────────────────────────────────────────
+ *  Target angle positioning (for M0 auto-tracking)
+ * ───────────────────────────────────────────────── */
+void motor_control_set_target_angle(uint8_t motor_idx, uint16_t centidegrees)
+{
+    if (motor_idx > 1) return;
+
+    BLDCMotor *m = (motor_idx == 0) ? &motor0 : &motor1;
+    float target_deg = (float)centidegrees / 100.0f;
+    float target_rad = target_deg * (float)M_PI / 180.0f;
+    float offset     = s_angle_offset[motor_idx];
+
+    /* Convert absolute target degree → shaft_angle relative to calibrated zero */
+    float shaft_target = target_rad + offset;
+
+    /* Switch to angle-control — PID holds position until next command.
+     * Do NOT restore previous mode — staying in angle-control prevents
+     * detent spring from snapping M0 away from the target. */
+    m->controller = MotionControlType::angle;
+    m->target = shaft_target;
+
+    /* Brief settle delay for PID to converge, then return.
+     * The PID continues holding position in the haptic loop's move() call. */
+    vTaskDelay(pdMS_TO_TICKS(300));
+
+    ESP_LOGI(TAG, "Motor %u → %.2f° (centideg=%u) holding", motor_idx,
+             (double)target_deg, centidegrees);
+}

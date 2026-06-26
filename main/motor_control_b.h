@@ -38,6 +38,11 @@ void motor_control_calibrate_zero(void);
 void motor_control_snap_to_zero(uint8_t motor_mask);  /* 0x01=M0, 0x02=M1, 0x03=both */
 void motor_control_snap_both_to_zero(void);
 
+/** Move a motor to a target angle (centi-degrees, 0.01° resolution).
+ *  Uses angle-control mode for smooth positioning, then restores
+ *  the previous motor mode.  Blocking call (~500ms settle time). */
+void motor_control_set_target_angle(uint8_t motor_idx, uint16_t centidegrees);
+
 /** Get the current motor mode for a motor. */
 motor_mode_t motor_control_get_mode(uint8_t motor_idx);
 

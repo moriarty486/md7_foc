@@ -53,6 +53,16 @@ static const char *TAG = "FOC";
 static int8_t   s_last_octave   = 0;
 float   s_angle_offset[2] = {0.0f, 0.0f};  /* zero‑point calibration per motor (non-static for motor_control_b.cpp) */
 
+/* ── Auto-positioning state (M0 note-tracking from Board A) ── */
+bool     s_m0_auto_positioning = false;  /* extern in uart_comm_b.cpp */
+bool     s_m0_octave_frozen    = false;  /* extern in uart_comm_b.cpp */
+static float    s_m0_auto_target_rad  = 0.0f;
+static int      s_m0_position_err_ms  = 0;
+static bool     s_was_in_angle_mode   = false;
+static int64_t  s_angle_mode_end_us   = 0;
+#define M0_AUTO_ERR_THRESHOLD_DEG  15.0f
+#define M0_AUTO_ERR_TIMEOUT_MS     100
+
 /* ── Sensor 0 — MT6701QT SSI on SPI2_HOST (CLK=IO18, DO=IO19, CSN=IO21) ── */
 MT6701SSI sensor0((gpio_num_t)PIN_M0_ENCODER_CSN,
                           (gpio_num_t)PIN_M0_ENCODER_SCL,
@@ -163,11 +173,15 @@ static void motor0_knob_task(void *arg)
         }
 
         /* Torque computation — skip if motor is in angle-control mode
-         * (e.g. during calibration).  The calibration routine sets
-         * target directly. */
+         * (e.g. during calibration or auto-positioning move).
+         * The angle-control routine sets target directly. */
         float torque;
         if (motor0.controller == MotionControlType::angle) {
-            /* Let external calibration control the target — no override */
+            /* Let external control handle the target — no override */
+            /* During angle-control, track the target for error detection */
+            s_m0_auto_target_rad = motor0.target - s_angle_offset[0];
+            s_m0_position_err_ms = 0;  /* reset error timer during move */
+            s_was_in_angle_mode  = true;
             motor0.move();
         } else if (motor_control_get_mode(0) == MOTOR_MODE_FREE_SPIN) {
             torque = 0.0f;
@@ -179,12 +193,51 @@ static void motor0_knob_task(void *arg)
             motor0.move();
         }
 
-        /* Skip octave/status update during angle mode (calibration) */
+        /* ── Auto-positioning error detection ────────────
+         *  Works in ALL modes (including angle-control) so the user
+         *  can grab M0 to override even while the PID is holding. */
+        if (s_m0_auto_positioning) {
+            /* Circular distance — handles angle wrap-around */
+            float diff = a - s_m0_auto_target_rad;
+            if (diff >  (float)M_PI) diff -= 2.0f * (float)M_PI;
+            if (diff < -(float)M_PI) diff += 2.0f * (float)M_PI;
+            float pos_err_deg = fabsf(diff) * 180.0f / (float)M_PI;
 
-        /* ── Update octave with hysteresis + debounce ─── */
+            /* Allow 800ms settling time after angle move completes */
+            if (!s_was_in_angle_mode) {
+                s_angle_mode_end_us = esp_timer_get_time();
+            }
+            s_was_in_angle_mode = false;  /* reset for next detection */
+            int64_t since_settle_us = esp_timer_get_time() - s_angle_mode_end_us;
+            if (since_settle_us < 800000) {
+                s_m0_position_err_ms = 0;  /* don't accumulate during settle */
+            } else if (pos_err_deg > M0_AUTO_ERR_THRESHOLD_DEG) {
+                s_m0_position_err_ms++;
+                if (s_m0_position_err_ms > M0_AUTO_ERR_TIMEOUT_MS) {
+                    /* User grabbed knob — cancel auto-positioning, restore detents */
+                    s_m0_auto_positioning = false;
+                    s_m0_octave_frozen = false;  /* resume normal octave detection */
+                    s_m0_position_err_ms = 0;
+                    motor0.controller = MotionControlType::torque;
+                    motor0.torque_controller = TorqueControlType::voltage;
+                    /* Notify Board A */
+                    uint8_t data[1] = { 0 };  /* motor 0 */
+                    uart_comm_b_send_command(CMD_MANUAL_OVERRIDE, data, 1);
+                    ESP_LOGI(TAG, "M0: manual override detected (err=%.1f°)",
+                             (double)pos_err_deg);
+                }
+            } else {
+                s_m0_position_err_ms = 0;  /* within threshold — reset */
+            }
+        }
+
+        /* ── Update octave with hysteresis + debounce ───
+         *  Only when NOT auto-positioning — during auto-tracking
+         *  the motor is at arbitrary note positions, not detent centers,
+         *  so octave detection would report garbage values. */
         uint32_t now_ms = esp_timer_get_time() / 1000;
 
-        if (new_oct != current_octave) {
+        if (!s_m0_auto_positioning && !s_m0_octave_frozen && new_oct != current_octave) {
             static int8_t  s_debounce_oct = -99;
             static uint32_t s_debounce_ms  = 0;
 

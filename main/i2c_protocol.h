@@ -31,6 +31,7 @@
 #define CMD_MOTOR_STATUS       0x17  /* Board B→A periodic: [m0_hi, m0_lo, m1_hi, m1_lo, octave, m0_notch, m1_notch] */
 #define CMD_CALIBRATE_ZERO      0x18  /* Board A→B: reset zero-point calibration */
 #define CMD_SNAP_TO_ZERO        0x19  /* + motor_mask(1): 0x01=M0, 0x02=M1, 0x03=both */
+#define CMD_MANUAL_OVERRIDE     0x1A  /* B→A: + motor(1) — user grabbed knob, auto-positioning stopped */
 #define CMD_PING               0xFF  /* heartbeat ping, echoed by PONG */
 #define CMD_NOTE_ON            0x30  /* + note(1) + velocity(1) */
 #define CMD_NOTE_OFF           0x31  /* + note(1) */
