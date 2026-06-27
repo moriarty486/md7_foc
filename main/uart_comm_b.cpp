@@ -28,6 +28,8 @@
 /* ── Auto-positioning flag from main.cpp ── */
 extern bool s_m0_auto_positioning;
 extern bool s_m0_octave_frozen;
+extern int64_t s_m0_override_ts;
+extern bool s_m0_new_target;
 
 static const char *TAG = "UART_COMM_B";
 
@@ -106,14 +108,30 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
         case CMD_SET_MOTOR_ANGLE: {
             uint8_t  motor = data[0];
             uint16_t angle = (uint16_t)((data[1] << 8) | data[2]);
-            printf("[MOTOR] SET_ANGLE motor=%u angle=%u centideg (%.2f°)\n",
-                   motor, angle, (double)(angle / 100.0f));
+            int64_t now_ms = esp_timer_get_time() / 1000;
+
+            /* Ignore SET_ANGLE for 500ms after manual override —
+             * prevents in-flight angle commands from re-enabling
+             * auto-positioning right after the user grabbed the knob. */
+            if (motor == 0 && s_m0_override_ts != 0) {
+                int64_t since_override = esp_timer_get_time() - s_m0_override_ts;
+                if (since_override < 500000) {
+                    ESP_LOGI(TAG, "SET_ANGLE ignored (override cooldown %lldus)",
+                             since_override);
+                    break;
+                }
+                s_m0_override_ts = 0;  /* cooldown expired, resume normal */
+            }
+
+            printf("[MOTOR] %lld SET_ANGLE motor=%u angle=%u centideg (%.2f°)\n",
+                   now_ms, motor, angle, (double)(angle / 100.0f));
             ESP_LOGI(TAG, "SET_ANGLE motor=%u angle=%u (%.2f°)", motor, angle,
                      (double)(angle / 100.0f));
             /* Signal auto-positioning active for M0 */
             if (motor == 0) {
                 s_m0_auto_positioning = true;
                 s_m0_octave_frozen = true;
+                s_m0_new_target = true;  /* reset error detector for this new angle */
             }
             motor_control_set_target_angle(motor, angle);
             break;

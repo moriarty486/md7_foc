@@ -56,12 +56,14 @@ float   s_angle_offset[2] = {0.0f, 0.0f};  /* zero‑point calibration per motor
 /* ── Auto-positioning state (M0 note-tracking from Board A) ── */
 bool     s_m0_auto_positioning = false;  /* extern in uart_comm_b.cpp */
 bool     s_m0_octave_frozen    = false;  /* extern in uart_comm_b.cpp */
+int64_t  s_m0_override_ts      = 0;      /* timestamp of last manual override */
+bool     s_m0_new_target       = false;  /* set by SET_ANGLE, cleared by error detector */
 static float    s_m0_auto_target_rad  = 0.0f;
 static int      s_m0_position_err_ms  = 0;
-static bool     s_was_in_angle_mode   = false;
-static int64_t  s_angle_mode_end_us   = 0;
-#define M0_AUTO_ERR_THRESHOLD_DEG  15.0f
-#define M0_AUTO_ERR_TIMEOUT_MS     100
+static float    s_m0_prev_err_deg     = 0.0f;  /* for decreasing-error detection */
+#define M0_AUTO_ERR_THRESHOLD_DEG  8.0f
+#define M0_AUTO_ERR_TIMEOUT_MS     50
+#define M0_OVERRIDE_COOLDOWN_US    500000  /* ignore SET_ANGLE for 500ms after override */
 
 /* ── Sensor 0 — MT6701QT SSI on SPI2_HOST (CLK=IO18, DO=IO19, CSN=IO21) ── */
 MT6701SSI sensor0((gpio_num_t)PIN_M0_ENCODER_CSN,
@@ -138,7 +140,7 @@ static void motor0_knob_task(void *arg)
         bool near_boundary = (fabsf(dist_from_center) > (step_rad * 0.5f - 0.052f));
         int8_t new_oct;
         if (!near_boundary) {
-            new_oct = (int8_t)(raw + 1);
+            new_oct = (int8_t)raw;       /* raw IS the octave: −2…+2 */
         } else {
             new_oct = current_octave;  /* stay in current region */
         }
@@ -178,10 +180,7 @@ static void motor0_knob_task(void *arg)
         float torque;
         if (motor0.controller == MotionControlType::angle) {
             /* Let external control handle the target — no override */
-            /* During angle-control, track the target for error detection */
             s_m0_auto_target_rad = motor0.target - s_angle_offset[0];
-            s_m0_position_err_ms = 0;  /* reset error timer during move */
-            s_was_in_angle_mode  = true;
             motor0.move();
         } else if (motor_control_get_mode(0) == MOTOR_MODE_FREE_SPIN) {
             torque = 0.0f;
@@ -194,40 +193,57 @@ static void motor0_knob_task(void *arg)
         }
 
         /* ── Auto-positioning error detection ────────────
-         *  Works in ALL modes (including angle-control) so the user
-         *  can grab M0 to override even while the PID is holding. */
+         *  Distinguishes PID transit (error decreasing) from user grab
+         *  (error increasing or sustained).  Only accumulates when the
+         *  knob is being pulled AWAY from the target, not during normal
+         *  motor transit toward it. */
         if (s_m0_auto_positioning) {
+            /* New target from Board A → reset error history so the first
+             * comparison doesn't see a spurious "increase" from the old note. */
+            if (s_m0_new_target) {
+                s_m0_new_target = false;
+                s_m0_position_err_ms = 0;
+                s_m0_prev_err_deg = 0.0f;
+            }
+
             /* Circular distance — handles angle wrap-around */
             float diff = a - s_m0_auto_target_rad;
             if (diff >  (float)M_PI) diff -= 2.0f * (float)M_PI;
             if (diff < -(float)M_PI) diff += 2.0f * (float)M_PI;
             float pos_err_deg = fabsf(diff) * 180.0f / (float)M_PI;
 
-            /* Allow 800ms settling time after angle move completes */
-            if (!s_was_in_angle_mode) {
-                s_angle_mode_end_us = esp_timer_get_time();
-            }
-            s_was_in_angle_mode = false;  /* reset for next detection */
-            int64_t since_settle_us = esp_timer_get_time() - s_angle_mode_end_us;
-            if (since_settle_us < 800000) {
-                s_m0_position_err_ms = 0;  /* don't accumulate during settle */
-            } else if (pos_err_deg > M0_AUTO_ERR_THRESHOLD_DEG) {
+            if (pos_err_deg <= M0_AUTO_ERR_THRESHOLD_DEG) {
+                /* Within threshold — motor is on target, safe to reset */
+                s_m0_position_err_ms = 0;
+                s_m0_prev_err_deg = pos_err_deg;
+            } else if (pos_err_deg < s_m0_prev_err_deg) {
+                /* Error decreasing — PID is moving motor toward target.
+                 * This is normal transit, not a user grab.  Reset counter. */
+                s_m0_position_err_ms = 0;
+                s_m0_prev_err_deg = pos_err_deg;
+            } else {
+                /* Error steady or increasing — user may be pulling knob away */
                 s_m0_position_err_ms++;
+                s_m0_prev_err_deg = pos_err_deg;
                 if (s_m0_position_err_ms > M0_AUTO_ERR_TIMEOUT_MS) {
                     /* User grabbed knob — cancel auto-positioning, restore detents */
-                    s_m0_auto_positioning = false;
-                    s_m0_octave_frozen = false;  /* resume normal octave detection */
+                    s_m0_override_ts = esp_timer_get_time();
                     s_m0_position_err_ms = 0;
-                    motor0.controller = MotionControlType::torque;
-                    motor0.torque_controller = TorqueControlType::voltage;
+                    motor_control_set_mode(0, MOTOR_MODE_DETENT);
                     /* Notify Board A */
                     uint8_t data[1] = { 0 };  /* motor 0 */
                     uart_comm_b_send_command(CMD_MANUAL_OVERRIDE, data, 1);
-                    ESP_LOGI(TAG, "M0: manual override detected (err=%.1f°)",
-                             (double)pos_err_deg);
+
+                    /* Compute nearest detent angle for logging */
+                    float a_deg = a * 180.0f / (float)M_PI;
+                    float detent = roundf(a_deg / 72.0f) * 72.0f;
+                    if (detent > 144.0f) detent = 144.0f;
+                    if (detent < -144.0f) detent = -144.0f;
+                    if (detent < 0.0f) detent += 360.0f;
+
+                    ESP_LOGI(TAG, "M0: manual override → DETENT (err=%.1f°, snap=%.0f°)",
+                             (double)pos_err_deg, (double)detent);
                 }
-            } else {
-                s_m0_position_err_ms = 0;  /* within threshold — reset */
             }
         }
 
@@ -248,6 +264,12 @@ static void motor0_knob_task(void *arg)
                 current_octave = new_oct;
                 s_last_octave  = new_oct;
                 s_debounce_oct = -99;
+
+                /* Log the detent angle */
+                float det_deg = (float)new_oct * 72.0f;
+                if (det_deg < 0.0f) det_deg += 360.0f;
+                ESP_LOGI(TAG, "Octave %+d → detent %.0f°", new_oct,
+                         (double)det_deg);
             }
         }
 

@@ -44,6 +44,14 @@ void motor_control_set_mode(uint8_t motor_idx, motor_mode_t mode)
         return;
     }
 
+    /* Mode change on M0 ends auto-positioning */
+    if (motor_idx == 0) {
+        extern bool s_m0_auto_positioning;
+        extern bool s_m0_octave_frozen;
+        s_m0_auto_positioning = false;
+        s_m0_octave_frozen = false;
+    }
+
     s_mode[motor_idx] = mode;
     BLDCMotor *m = (motor_idx == 0) ? &motor0 : &motor1;
 
@@ -153,11 +161,26 @@ void motor_control_snap_to_zero(uint8_t mask)
         if (!(mask & (1 << i))) continue;  /* skip this motor */
         float raw    = motors[i]->shaft_angle;
         float offset = s_angle_offset[i];
+
+        /* Current calibrated angle, normalised to [0, 2π) */
+        float cal = raw - offset;
+        cal = fmodf(cal, 2.0f * (float)M_PI);
+        if (cal < 0.0f) cal += 2.0f * (float)M_PI;
+
+        /* Nearest 72° detent centre in calibrated space */
+        float step    = (2.0f * (float)M_PI) / (float)s_detents[i];
+        float nearest = roundf(cal / step) * step;
+
+        /* Shortest path from current shaft angle to that detent */
+        float target_raw = nearest + offset;   /* convert back to shaft space */
         float raw_mod = fmodf(raw, 2.0f * (float)M_PI);
         if (raw_mod < 0.0f) raw_mod += 2.0f * (float)M_PI;
-        float diff = offset - raw_mod;
+        float target_mod = fmodf(target_raw, 2.0f * (float)M_PI);
+        if (target_mod < 0.0f) target_mod += 2.0f * (float)M_PI;
+        float diff = target_mod - raw_mod;
         if (diff >  (float)M_PI) diff -= 2.0f * (float)M_PI;
         if (diff < -(float)M_PI) diff += 2.0f * (float)M_PI;
+
         motors[i]->controller = MotionControlType::angle;
         motors[i]->target = raw + diff;
     }
@@ -263,21 +286,15 @@ void motor_control_set_target_angle(uint8_t motor_idx, uint16_t centidegrees)
     BLDCMotor *m = (motor_idx == 0) ? &motor0 : &motor1;
     float target_deg = (float)centidegrees / 100.0f;
     float target_rad = target_deg * (float)M_PI / 180.0f;
-    float offset     = s_angle_offset[motor_idx];
 
     /* Convert absolute target degree → shaft_angle relative to calibrated zero */
-    float shaft_target = target_rad + offset;
+    float shaft_target = target_rad + s_angle_offset[motor_idx];
 
-    /* Switch to angle-control — PID holds position until next command.
-     * Do NOT restore previous mode — staying in angle-control prevents
-     * detent spring from snapping M0 away from the target. */
+    /* Switch to angle-control — non-blocking, PID converges via haptic loop.
+     * The haptic loop calls move() every 1ms, so the PID tracks immediately. */
     m->controller = MotionControlType::angle;
     m->target = shaft_target;
 
-    /* Brief settle delay for PID to converge, then return.
-     * The PID continues holding position in the haptic loop's move() call. */
-    vTaskDelay(pdMS_TO_TICKS(300));
-
-    ESP_LOGI(TAG, "Motor %u → %.2f° (centideg=%u) holding", motor_idx,
+    ESP_LOGD(TAG, "Motor %u → %.2f° (centideg=%u)", motor_idx,
              (double)target_deg, centidegrees);
 }
