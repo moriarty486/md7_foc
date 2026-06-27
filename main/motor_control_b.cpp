@@ -287,18 +287,20 @@ void motor_control_set_target_angle(uint8_t motor_idx, uint16_t centidegrees)
     float target_deg = (float)centidegrees / 100.0f;
     float target_rad = target_deg * (float)M_PI / 180.0f;
 
-    /* Convert absolute target degree → shaft_angle relative to calibrated zero */
-    float shaft_target = target_rad + s_angle_offset[motor_idx];
+    /* Shortest-path: compute the shortest angular distance in calibrated
+     * (normalised) space, then apply to the raw shaft angle to preserve
+     * the accumulated turn count.  Avoids the motor taking the long way
+     * around the 0°/360° wrap. */
+    float offset  = s_angle_offset[motor_idx];
+    float cal_cur = m->shaft_angle - offset;            /* raw calibrated */
+    cal_cur = fmodf(cal_cur, 2.0f * (float)M_PI);       /* normalise to [0, 2π) */
+    if (cal_cur < 0.0f) cal_cur += 2.0f * (float)M_PI;
 
-    /* Shortest-path: SimpleFOC angle PID uses raw error (target - shaft_angle)
-     * without wrap-around.  Adjust target so the motor always takes the
-     * shortest angular path instead of potentially spinning 348° to move 12°. */
-    float current = m->shaft_angle;
-    float diff = shaft_target - current;
-    /* normalise diff to [-π, +π] */
+    float diff = target_rad - cal_cur;                  /* shortest arc */
     while (diff >  (float)M_PI) diff -= 2.0f * (float)M_PI;
     while (diff < -(float)M_PI) diff += 2.0f * (float)M_PI;
-    m->target = current + diff;   /* shortest path = current + normalised diff */
+
+    m->target = m->shaft_angle + diff;   /* preserves turn count, shortest path */
 
     /* Switch to angle-control — non-blocking, PID converges via haptic loop.
      * The haptic loop calls move() every 1ms, so the PID tracks immediately. */
