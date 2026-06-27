@@ -290,10 +290,19 @@ void motor_control_set_target_angle(uint8_t motor_idx, uint16_t centidegrees)
     /* Convert absolute target degree → shaft_angle relative to calibrated zero */
     float shaft_target = target_rad + s_angle_offset[motor_idx];
 
+    /* Shortest-path: SimpleFOC angle PID uses raw error (target - shaft_angle)
+     * without wrap-around.  Adjust target so the motor always takes the
+     * shortest angular path instead of potentially spinning 348° to move 12°. */
+    float current = m->shaft_angle;
+    float diff = shaft_target - current;
+    /* normalise diff to [-π, +π] */
+    while (diff >  (float)M_PI) diff -= 2.0f * (float)M_PI;
+    while (diff < -(float)M_PI) diff += 2.0f * (float)M_PI;
+    m->target = current + diff;   /* shortest path = current + normalised diff */
+
     /* Switch to angle-control — non-blocking, PID converges via haptic loop.
      * The haptic loop calls move() every 1ms, so the PID tracks immediately. */
     m->controller = MotionControlType::angle;
-    m->target = shaft_target;
 
     ESP_LOGD(TAG, "Motor %u → %.2f° (centideg=%u)", motor_idx,
              (double)target_deg, centidegrees);
