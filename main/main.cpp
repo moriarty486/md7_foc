@@ -226,10 +226,10 @@ static void motor0_knob_task(void *arg)
 
             /* Skip error detection during PID transit settle window */
             if (esp_timer_get_time() >= s_m0_settle_until_us) {
-                /* Circular distance — handles angle wrap-around */
+                /* Circular distance — handles multi-turn wrap-around */
                 float diff = a - s_m0_auto_target_rad;
-                if (diff >  (float)M_PI) diff -= 2.0f * (float)M_PI;
-                if (diff < -(float)M_PI) diff += 2.0f * (float)M_PI;
+                while (diff >  (float)M_PI) diff -= 2.0f * (float)M_PI;
+                while (diff < -(float)M_PI) diff += 2.0f * (float)M_PI;
                 float pos_err_deg = fabsf(diff) * 180.0f / (float)M_PI;
 
                 if (pos_err_deg <= M0_AUTO_ERR_THRESHOLD_DEG) {
