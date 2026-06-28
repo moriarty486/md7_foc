@@ -12,10 +12,10 @@
  * CHECKSUM = XOR of LENGTH, CMD, and all DATA bytes.
  */
 
-#include "uart_comm_b.h"
-#include "i2c_protocol.h"
+#include "comm/uart_comm_b.h"
+#include "core/cmd_protocol.h"
 #include "motor_control_b.h"
-#include "pin_config_b.h"
+#include "core/pin_config_b.h"
 #include "driver/uart.h"
 #include "driver/gpio.h"
 #include "esp_log.h"
@@ -40,22 +40,15 @@ static const char *TAG = "UART_COMM_B";
 #define UART_BAUD_DEFAULT   115200
 #define UART_BUF_SIZE       1024
 
-/* ── Frame constants ─────────────────────────────── */
-#define FRAME_SYNC          0xAA
-#define FRAME_OVERHEAD      3     /* SYNC + LENGTH + CHECKSUM */
-#define FRAME_MAX_DATA      128   /* max payload after CMD */
-#define FRAME_MAX_TOTAL     (FRAME_OVERHEAD + 1 + FRAME_MAX_DATA)
+/* ── Frame format — see uart_frame.h ─────────────── */
+#include "core/uart_frame.h"
+#define FRAME_OVERHEAD      UART_FRAME_OVERHEAD
 
 /* ── Receive state machine ───────────────────────── */
-typedef enum {
-    RX_WAIT_SYNC = 0,
-    RX_WAIT_LENGTH,
-    RX_WAIT_CMD_DATA,
-    RX_WAIT_CHECKSUM,
-} rx_state_t;
+typedef uart_rx_state_t rx_state_t;
 
-static uint8_t         s_rx_buf[FRAME_MAX_TOTAL];
-static volatile rx_state_t s_rx_state = RX_WAIT_SYNC;
+static uint8_t         s_rx_buf[UART_FRAME_MAX_TOTAL];
+static volatile rx_state_t s_rx_state = UART_RX_WAIT_SYNC;
 static volatile uint8_t    s_rx_len_remaining; /* bytes left to collect */
 static volatile uint8_t    s_frame_len;        /* LENGTH field value */
 static volatile uint8_t    s_frame_cmd;        /* CMD byte */
@@ -215,7 +208,7 @@ static void uart_event_task(void *pvParameters)
     ESP_LOGI(TAG, "UART event task started");
 
     uint8_t byte;
-    static uint8_t cmd_buf[FRAME_MAX_DATA + 1]; /* CMD + DATA */
+    static uint8_t cmd_buf[UART_FRAME_MAX_DATA + 1]; /* CMD + DATA */
     static uint8_t cmd_data_len;
 
     for (;;) {
@@ -228,34 +221,34 @@ static void uart_event_task(void *pvParameters)
 
         switch (s_rx_state) {
 
-        case RX_WAIT_SYNC:
-            if (byte == FRAME_SYNC) {
-                s_rx_state = RX_WAIT_LENGTH;
+        case UART_RX_WAIT_SYNC:
+            if (byte == UART_FRAME_SYNC) {
+                s_rx_state = UART_RX_WAIT_LENGTH;
             }
             break;
 
-        case RX_WAIT_LENGTH:
-            if (byte >= 1 && byte <= (FRAME_MAX_DATA + 1)) {
+        case UART_RX_WAIT_LENGTH:
+            if (byte >= 1 && byte <= (UART_FRAME_MAX_DATA + 1)) {
                 s_frame_len = byte;
                 cmd_data_len = 0;
                 s_rx_len_remaining = byte;
-                s_rx_state = RX_WAIT_CMD_DATA;
+                s_rx_state = UART_RX_WAIT_CMD_DATA;
             } else {
                 ESP_LOGW(TAG, "Bad frame length: %u", byte);
-                s_rx_state = RX_WAIT_SYNC;
+                s_rx_state = UART_RX_WAIT_SYNC;
             }
             break;
 
-        case RX_WAIT_CMD_DATA:
+        case UART_RX_WAIT_CMD_DATA:
             cmd_buf[cmd_data_len++] = byte;
             s_rx_len_remaining--;
 
             if (s_rx_len_remaining == 0) {
-                s_rx_state = RX_WAIT_CHECKSUM;
+                s_rx_state = UART_RX_WAIT_CHECKSUM;
             }
             break;
 
-        case RX_WAIT_CHECKSUM: {
+        case UART_RX_WAIT_CHECKSUM: {
             /* Verify checksum */
             uint8_t calc = s_frame_len;
             for (uint8_t i = 0; i < cmd_data_len; i++) {
@@ -276,30 +269,10 @@ static void uart_event_task(void *pvParameters)
                 ESP_LOGW(TAG, "Checksum mismatch: calc=0x%02X rx=0x%02X",
                          calc, byte);
             }
-            s_rx_state = RX_WAIT_SYNC;
+            s_rx_state = UART_RX_WAIT_SYNC;
             break;
         }
         }
-    }
-}
-
-/* ── Periodic debug stats task ───────────────────── */
-static void uart_stats_task(void *pvParameters)
-{
-    (void)pvParameters;
-    uint32_t last_ms = 0;
-
-    for (;;) {
-        uint32_t now_ms = esp_timer_get_time() / 1000;
-        if ((now_ms - last_ms) > 3000) {
-            ESP_LOGI(TAG, "=== UART STATS ===");
-            ESP_LOGI(TAG, "Bytes RX:   %lu", s_dbg_bytes_rx);
-            ESP_LOGI(TAG, "Frames OK:  %lu", s_dbg_frames_ok);
-            ESP_LOGI(TAG, "CS errors:  %lu", s_dbg_frames_cs_err);
-            ESP_LOGI(TAG, "==================");
-            last_ms = now_ms;
-        }
-        vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
 
@@ -346,7 +319,7 @@ esp_err_t uart_comm_b_init(uint32_t baud_rate)
     }
 
     /* Reset receive state machine */
-    s_rx_state = RX_WAIT_SYNC;
+    s_rx_state = UART_RX_WAIT_SYNC;
 
     /* Launch UART event processing task */
     BaseType_t ret = xTaskCreate(uart_event_task, "uart_evt",
@@ -357,13 +330,6 @@ esp_err_t uart_comm_b_init(uint32_t baud_rate)
         return ESP_ERR_NO_MEM;
     }
 
-    /* Launch stats task */
-    ret = xTaskCreate(uart_stats_task, "uart_stats",
-                        2048, NULL, 2, NULL);
-    if (ret != pdPASS) {
-        ESP_LOGW(TAG, "Stats task not created (non-fatal)");
-    }
-
     ESP_LOGI(TAG, "UART%d ready: TX=IO%d RX=IO%d baud=%lu",
              UART_PORT, UART_TX_PIN, UART_RX_PIN, (unsigned long)baud_rate);
     return ESP_OK;
@@ -372,17 +338,17 @@ esp_err_t uart_comm_b_init(uint32_t baud_rate)
 esp_err_t uart_comm_b_send_command(uint8_t cmd, const uint8_t *data,
                                    size_t len)
 {
-    if (len > FRAME_MAX_DATA) {
+    if (len > UART_FRAME_MAX_DATA) {
         ESP_LOGE(TAG, "Command data too long: %u > %u",
-                 (unsigned)len, FRAME_MAX_DATA);
+                 (unsigned)len, UART_FRAME_MAX_DATA);
         return ESP_ERR_INVALID_ARG;
     }
 
-    uint8_t frame[FRAME_MAX_TOTAL];
+    uint8_t frame[UART_FRAME_MAX_TOTAL];
     size_t frame_len = 0;
 
     /* SYNC */
-    frame[frame_len++] = FRAME_SYNC;
+    frame[frame_len++] = UART_FRAME_SYNC;
 
     /* LENGTH = CMD + DATA */
     uint8_t pkt_len = (uint8_t)(1 + len);

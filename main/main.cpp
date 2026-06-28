@@ -23,11 +23,11 @@
 #include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "uart_comm_b.h"
-#include "i2c_protocol.h"
+#include "comm/uart_comm_b.h"
+#include "core/cmd_protocol.h"
 #include "motor_control_b.h"
-#include "mt6701_ssi.h"
-#include "pin_config_b.h"
+#include "hw/mt6701_ssi.h"
+#include "core/pin_config_b.h"
 #include <math.h>
 #include <stdio.h>
 
@@ -52,6 +52,56 @@ static const char *TAG = "FOC";
 /* ── Knob state ────────────────────────────────────────────────── */
 static int8_t   s_last_octave   = 0;
 float   s_angle_offset[2] = {0.0f, 0.0f};  /* zero‑point calibration per motor (non-static for motor_control_b.cpp) */
+
+/* ── Shared haptic torque ──────────────────────────────────────
+ *  Computes spring + notch torque for a detent knob.
+ *  Used by both motor0_knob_task and motor1_disc_task (MODE_DETENT).
+ *
+ *  Parameters:
+ *    a          — calibrated angle, normalised to [-π, +π] (rad)
+ *    velocity   — shaft velocity (rad/s)
+ *    detents    — number of detent regions (e.g. 5)
+ *    region_raw — [out] which region the angle is in (-half … +half)
+ *    centre     — [out] centre angle of that region (rad)
+ *
+ *  Returns total torque in V.                                          */
+static float compute_detent_torque(float a, float velocity, int detents,
+                                   int *region_raw, float *centre)
+{
+    float step_rad = (2.0f * (float)M_PI) / (float)detents;
+    int raw = (int)roundf(a / step_rad);
+    int half = detents / 2;
+    if (raw < -half) raw = -half;
+    if (raw >  half) raw =  half;
+
+    float region_center = (float)raw * step_rad;
+    if (region_raw) *region_raw = raw;
+    if (centre)     *centre      = region_center;
+
+    /* Linear spring toward region centre */
+    float error         = a - region_center;
+    float spring_torque = -KNOB_SPRING_STRENGTH * error;
+
+    /* Anti-stiction nudge — only near centre at low velocity */
+    if (fabsf(velocity) < 0.5f && fabsf(error) > 0.01f) {
+        if (fabsf(spring_torque) < 0.5f) {
+            spring_torque = (error > 0.0f) ? -0.5f : 0.5f;
+        }
+    }
+
+    /* Detent notches at region boundaries */
+    float notch_torque = 0.0f;
+    for (int i = 0; i < detents; i++) {
+        float boundary = ((float)i + 0.5f) * step_rad;
+        float dist     = a - boundary;
+        if (fabsf(dist) < KNOB_NOTCH_WIDTH) {
+            notch_torque += KNOB_NOTCH_STRENGTH
+                            * sinf(dist * (float)M_PI / KNOB_NOTCH_WIDTH);
+        }
+    }
+
+    return spring_torque + notch_torque - KNOB_DAMPING * velocity;
+}
 
 /* ── Auto-positioning state (M0 note-tracking from Board A) ── */
 bool     s_m0_auto_positioning = false;  /* extern in uart_comm_b.cpp */
@@ -124,18 +174,12 @@ static void motor0_knob_task(void *arg)
         if (a >  (float)M_PI) a -= 2.0f * (float)M_PI;
         if (a < -(float)M_PI) a += 2.0f * (float)M_PI;
 
-        /* ── Determine current octave region with hysteresis ──
-         *   Dynamic detent count from motor_control_b.cpp.
-         *   Step size = 360° / detents.                           */
+        /* ── Compute detent torque + region info ────── */
+        int raw;
+        float region_center;
+        float detent_torque = compute_detent_torque(a, velocity,
+                                    (int)s_detents[0], &raw, &region_center);
         float step_rad = (2.0f * (float)M_PI) / (float)s_detents[0];
-        int raw = (int)roundf(a / step_rad);
-        /* Clamp to valid notch range based on actual detent count */
-        int half_det = (int)s_detents[0] / 2;
-        if (raw < -half_det) raw = -half_det;
-        if (raw >  half_det) raw =  half_det;
-
-        /* ── Compute region center for both spring and hysteresis ── */
-        float region_center  = (float)raw * step_rad;
 
         /* Hysteresis: within 3° of boundary → keep previous octave */
         float dist_from_center = a - region_center;
@@ -145,35 +189,6 @@ static void motor0_knob_task(void *arg)
             new_oct = -(int8_t)raw;      /* negated: turning CCW → +octave */
         } else {
             new_oct = current_octave;  /* stay in current region */
-        }
-
-        /* ── Linear spring — pulls toward region center ──
-         *   Centers at raw·step: -144°, -72°, 0°, +72°, +144°    */
-        float error          = a - region_center;
-        float spring_torque  = -KNOB_SPRING_STRENGTH * error;
-
-        /* ── Anti‑stiction nudge ────────────────────────────
-         *   When the knob is stationary near center, the linear
-         *   spring may be too weak to overcome motor stiction.
-         *   Apply a 0.5V nudge toward center — only at low
-         *   velocity so it disengages once movement starts,
-         *   preventing limit‑cycle oscillation.               */
-        if (fabsf(velocity) < 0.5f && fabsf(error) > 0.01f) {
-            if (fabsf(spring_torque) < 0.5f) {
-                spring_torque = (error > 0.0f) ? -0.5f : 0.5f;
-            }
-        }
-
-        /* ── Detent notches at boundaries between regions ── */
-        float notch_torque = 0.0f;
-        int detents = (int)s_detents[0];
-        for (int i = 0; i < detents; i++) {
-            float boundary = ((float)i + 0.5f) * step_rad;
-            float dist     = a - boundary;
-            if (fabsf(dist) < KNOB_NOTCH_WIDTH) {
-                notch_torque += KNOB_NOTCH_STRENGTH
-                                * sinf(dist * (float)M_PI / KNOB_NOTCH_WIDTH);
-            }
         }
 
         /* Torque computation — skip if motor is in angle-control mode
@@ -189,7 +204,7 @@ static void motor0_knob_task(void *arg)
             motor0.target = torque;
             motor0.move();
         } else {
-            torque = spring_torque + notch_torque - KNOB_DAMPING * velocity;
+            torque = detent_torque;
             motor0.target = torque;
             motor0.move();
         }
@@ -376,36 +391,8 @@ static void motor1_disc_task(void *arg)
             if (a >  (float)M_PI) a -= 2.0f * (float)M_PI;
             if (a < -(float)M_PI) a += 2.0f * (float)M_PI;
 
-            float step_rad = (2.0f * (float)M_PI) / (float)s_detents[1];
-            int raw = (int)roundf(a / step_rad);
-            int half_det = (int)s_detents[1] / 2;
-            if (raw < -half_det) raw = -half_det;
-            if (raw >  half_det) raw =  half_det;
-
-            float region_center = (float)raw * step_rad;
-            float error         = a - region_center;
-            float spring_torque = -KNOB_SPRING_STRENGTH * error;
-
-            /* Anti‑stiction nudge */
-            if (fabsf(velocity) < 0.5f && fabsf(error) > 0.01f) {
-                if (fabsf(spring_torque) < 0.5f) {
-                    spring_torque = (error > 0.0f) ? -0.5f : 0.5f;
-                }
-            }
-
-            /* Detent notches */
-            float notch_torque = 0.0f;
-            int detents = (int)s_detents[1];
-            for (int i = 0; i < detents; i++) {
-                float boundary = ((float)i + 0.5f) * step_rad;
-                float dist     = a - boundary;
-                if (fabsf(dist) < KNOB_NOTCH_WIDTH) {
-                    notch_torque += KNOB_NOTCH_STRENGTH
-                                    * sinf(dist * (float)M_PI / KNOB_NOTCH_WIDTH);
-                }
-            }
-
-            float torque = spring_torque + notch_torque - KNOB_DAMPING * velocity;
+            float torque = compute_detent_torque(a, velocity,
+                                                 (int)s_detents[1], NULL, NULL);
             motor1.target = torque;
         } else if (motor_control_get_mode(1) == MOTOR_MODE_SPRING_RETURN) {
             /* ── Spring-return to zero ───────────────────

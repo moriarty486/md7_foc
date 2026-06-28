@@ -11,7 +11,7 @@
  * throughout, then extract the 14-bit angle from the SSI frame.
  */
 
-#include "mt6701_ssi.h"
+#include "hw/mt6701_ssi.h"
 #include "esp_log.h"
 #include <cstring>
 

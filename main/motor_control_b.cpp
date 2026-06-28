@@ -6,7 +6,7 @@
  * since all motor/sensor state is owned by main.cpp.
  */
 #include "motor_control_b.h"
-#include "mt6701_ssi.h"
+#include "hw/mt6701_ssi.h"
 #include "esp_simplefoc.h"
 #include "esp_log.h"
 #include "nvs.h"

@@ -6,7 +6,7 @@
  */
 #pragma once
 
-#include "i2c_protocol.h"
+#include "core/cmd_protocol.h"
 #include <stdint.h>
 
 #ifdef __cplusplus
