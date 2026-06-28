@@ -274,7 +274,9 @@ static void motor0_knob_task(void *arg)
          *  so octave detection would report garbage values. */
         uint32_t now_ms = esp_timer_get_time() / 1000;
 
-        if (!s_m0_auto_positioning && !s_m0_octave_frozen && new_oct != current_octave) {
+        if (!s_m0_auto_positioning && !s_m0_octave_frozen
+            && motor_control_get_mode(0) == MOTOR_MODE_DETENT
+            && new_oct != current_octave) {
             static int8_t  s_debounce_oct = -99;
             static uint32_t s_debounce_ms  = 0;
 
@@ -519,7 +521,7 @@ extern "C" void app_main(void)
     motor1.torque_controller = TorqueControlType::voltage;
     motor1.voltage_limit = 4.5;
     motor1.voltage_sensor_align = 0.8;
-    motor1.LPF_velocity.Tf = 0.005f;
+    motor1.LPF_velocity.Tf = 0.0015f;  /* match M0 — stable detent damping */
 
     /* ── Init both motors in parallel (cuts boot time ~50%) ── */
     {
