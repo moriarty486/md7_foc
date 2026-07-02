@@ -43,6 +43,7 @@
 #define CMD_LOOPER_CTL         0x38  /* + track(1) + action(1) */
 #define CMD_SET_DRUM_PATTERN   0x39  /* + pattern(1) */
 #define CMD_ALL_NOTES_OFF      0x3A  /* panic */
+#define CMD_BEAT_PULSE         0x4B  /* Board A→B: + step(1) + velocity(1) — trigger haptic on beat */
 
 /* ── Enums ──────────────────────────────────────── */
 typedef enum {

@@ -75,6 +75,7 @@ static const cmd_info_t s_cmd_table[] = {
     {CMD_OCTAVE_SHIFT,      2},   /* CMD + octave (signed int8) */
     {CMD_CALIBRATE_ZERO,    1},   /* CMD only */
     {CMD_SNAP_TO_ZERO,      2},   /* CMD + motor_mask */
+    {CMD_BEAT_PULSE,        3},   /* CMD + step + velocity — haptic beat */
     {CMD_PING,              1},   /* CMD only */
 };
 
@@ -190,6 +191,19 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
             uint8_t mask = data[0];
             ESP_LOGW(TAG, "!!! CMD_SNAP_TO_ZERO mask=0x%02X !!!", mask);
             motor_control_snap_to_zero(mask);
+            break;
+        }
+        case CMD_BEAT_PULSE: {
+            /* Board A forwards sequencer beat → brief haptic pulse on M1.
+             * data[0] = step (0-15), data[1] = velocity (0-127) */
+            uint8_t step     = data[0];
+            uint8_t velocity = data[1];
+            ESP_LOGI(TAG, "[SYNC] BEAT step=%d vel=%d → M1 haptic pulse", step, velocity);
+            /* Trigger a one-shot haptic pulse — main loop applies & clears */
+            extern void motor_control_haptic_pulse(uint8_t motor_idx, int8_t strength);
+            int8_t strength = (int8_t)((velocity * 70) / 127);  /* 0-70% */
+            if (strength < 12) strength = 12;
+            motor_control_haptic_pulse(1, strength);
             break;
         }
         default:

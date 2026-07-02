@@ -19,6 +19,12 @@ void motor_control_set_mode(uint8_t motor_idx, motor_mode_t mode);
 /** Set torque percentage (-100 to +100) on a motor. */
 void motor_control_set_torque(uint8_t motor_idx, int8_t torque_pct);
 
+/** Trigger a one-shot haptic pulse (brief torque blip, auto-clears). */
+void motor_control_haptic_pulse(uint8_t motor_idx, int8_t strength);
+
+/** Get active haptic voltage (call before move(), returns 0 if none). */
+float motor_control_get_haptic_voltage(uint8_t motor_idx);
+
 /** Set detent count for haptic notch spacing. */
 void motor_control_set_detents(uint8_t motor_idx, uint8_t detents);
 

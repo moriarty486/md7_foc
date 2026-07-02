@@ -8,6 +8,7 @@
 #include "motor_control_b.h"
 #include "hw/mt6701_ssi.h"
 #include "esp_simplefoc.h"
+#include "esp_timer.h"
 #include "esp_log.h"
 #include "nvs.h"
 #include <math.h>
@@ -103,6 +104,30 @@ void motor_control_set_torque(uint8_t motor_idx, int8_t torque_pct)
 
     ESP_LOGI(TAG, "Motor %u torque: %d%% → %.2f V", motor_idx, torque_pct,
              (double)voltage);
+}
+
+/* ─────────────────────────────────────────────────
+ *  Haptic pulse (one-shot, self-clearing)
+ * ───────────────────────────────────────────────── */
+static int64_t s_haptic_pulse_until[2] = {0, 0};
+static float   s_haptic_pulse_voltage[2] = {0.0f, 0.0f};
+
+void motor_control_haptic_pulse(uint8_t motor_idx, int8_t strength)
+{
+    if (motor_idx > 1) return;
+    /* Schedule a 15ms torque blip — main loop applies & clears */
+    s_haptic_pulse_voltage[motor_idx] = (float)strength * 0.045f;
+    s_haptic_pulse_until[motor_idx] = esp_timer_get_time() + 15000;  /* 15ms */
+}
+
+float motor_control_get_haptic_voltage(uint8_t motor_idx)
+{
+    if (motor_idx > 1) return 0.0f;
+    if (esp_timer_get_time() > s_haptic_pulse_until[motor_idx]) {
+        s_haptic_pulse_voltage[motor_idx] = 0.0f;
+        return 0.0f;
+    }
+    return s_haptic_pulse_voltage[motor_idx];
 }
 
 /* ─────────────────────────────────────────────────

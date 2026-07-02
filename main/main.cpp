@@ -433,6 +433,14 @@ static void motor1_disc_task(void *arg)
 
         motor1.move();
 
+        /* ── Apply any active haptic pulse (beat sync from Board A) ── */
+        extern float motor_control_get_haptic_voltage(uint8_t motor_idx);
+        float haptic_v = motor_control_get_haptic_voltage(1);
+        if (haptic_v != 0.0f) {
+            motor1.target += haptic_v;
+            motor1.move();
+        }
+
         vTaskDelay(pdMS_TO_TICKS(1));
     }
 }
