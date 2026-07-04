@@ -26,6 +26,7 @@
 #include "comm/uart_comm_b.h"
 #include "core/cmd_protocol.h"
 #include "motor_control_b.h"
+#include "motor_cascade.h"
 #include "hw/mt6701_ssi.h"
 #include "core/pin_config_b.h"
 #include <math.h>
@@ -204,8 +205,26 @@ static void motor0_knob_task(void *arg)
             motor0.target = torque;
             motor0.move();
         } else {
-            torque = detent_torque;
-            motor0.target = torque;
+            /* Cascade override: angle control for M0 (wide detents) */
+            if (motor_control_override_is_active(0)) {
+                float target_deg = motor_control_get_override_angle(0);
+                float target_rad = target_deg * (float)M_PI / 180.0f + s_angle_offset[0];
+                motor0.controller = MotionControlType::angle;
+                motor0.P_angle.P = 20.0f;
+                motor0.target = target_rad;
+                motor0.move();
+            } else {
+                torque = detent_torque;
+                motor0.target = torque;
+                motor0.move();
+            }
+        }
+
+        /* ── Apply any active haptic / cascade nudge to M0 ── */
+        extern float motor_control_get_haptic_voltage(uint8_t motor_idx);
+        float haptic_m0 = motor_control_get_haptic_voltage(0);
+        if (haptic_m0 != 0.0f) {
+            motor0.target += haptic_m0;
             motor0.move();
         }
 
@@ -276,6 +295,7 @@ static void motor0_knob_task(void *arg)
 
         if (!s_m0_auto_positioning && !s_m0_octave_frozen
             && motor_control_get_mode(0) == MOTOR_MODE_DETENT
+            && !motor_cascade_is_active()
             && new_oct != current_octave) {
             static int8_t  s_debounce_oct = -99;
             static uint32_t s_debounce_ms  = 0;
@@ -324,6 +344,11 @@ static void motor0_knob_task(void *arg)
             if (m1_notch_raw < 0) m1_notch_raw += m1_det;
             uint8_t m0_notch = (uint8_t)m0_notch_raw;
             uint8_t m1_notch = (uint8_t)m1_notch_raw;
+
+            /* ── M0→M1 cascade (explicit protocol from Board A) ── */
+            bool cascade_changed;
+            motor_cascade_update(m0_notch, m1_notch, m0_det, m1_det,
+                                 &m1_notch, &cascade_changed);
 
             uint8_t payload[7] = {
                 (uint8_t)(a0 >> 8), (uint8_t)(a0 & 0xFF),
@@ -384,8 +409,16 @@ static void motor1_disc_task(void *arg)
         } else if (motor_control_get_mode(1) == MOTOR_MODE_FREE_SPIN) {
             motor1.target = 0.0f;
         } else if (motor_control_get_mode(1) == MOTOR_MODE_DETENT) {
-            /* ── Same detent haptics as motor 0 ──────────── */
-            float raw_angle = motor1.shaft_angle;
+            /* Cascade override: angle control for M1 */
+            if (motor_control_override_is_active(1)) {
+                float target_deg = motor_control_get_override_angle(1);
+                float target_rad = target_deg * (float)M_PI / 180.0f + s_angle_offset[1];
+                motor1.controller = MotionControlType::angle;
+                motor1.P_angle.P = 20.0f;
+                motor1.target = target_rad;
+            } else {
+                /* ── Same detent haptics as motor 0 ──────────── */
+                float raw_angle = motor1.shaft_angle;
             float angle     = raw_angle - s_angle_offset[1];
             float velocity  = motor1.shaft_velocity;
 
@@ -396,6 +429,7 @@ static void motor1_disc_task(void *arg)
             float torque = compute_detent_torque(a, velocity,
                                                  (int)s_detents[1], NULL, NULL);
             motor1.target = torque;
+            }
         } else if (motor_control_get_mode(1) == MOTOR_MODE_SPRING_RETURN) {
             /* ── Spring-return to zero ───────────────────
              *  Torque proportional to angular displacement
@@ -453,7 +487,9 @@ extern "C" void app_main(void)
     /* ── Suppress non-encoder log output ───────────────── */
     esp_log_level_set("*", ESP_LOG_WARN);
     esp_log_level_set("FOC", ESP_LOG_INFO);
-    esp_log_level_set("MOTOR_CTRL", ESP_LOG_INFO);  /* calibration logs */
+    esp_log_level_set("MOTOR_CTRL", ESP_LOG_INFO);
+    esp_log_level_set("UART_COMM_B", ESP_LOG_INFO);
+    esp_log_level_set("CASCADE", ESP_LOG_INFO);  /* calibration logs */
 
     /* ── NVS — persist calibration across reboots ──────── */
     esp_err_t nvs_err = nvs_flash_init();
@@ -470,6 +506,7 @@ extern "C" void app_main(void)
      *  TX=GPIO4  → Board A RX (GPIO46)
      * ───────────────────────────────────────────────────── */
     uart_comm_b_init(115200);
+    motor_cascade_init();
 
     /* ─────────────────────────────────────────────────────
      *  Sensor 0 — MT6701QT SSI (SPI2: CLK=IO18, DO=IO19, CSN=IO21)

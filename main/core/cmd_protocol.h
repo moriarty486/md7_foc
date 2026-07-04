@@ -32,6 +32,8 @@
 #define CMD_CALIBRATE_ZERO      0x18  /* Board A→B: reset zero-point calibration */
 #define CMD_SNAP_TO_ZERO        0x19  /* + motor_mask(1): 0x01=M0, 0x02=M1, 0x03=both */
 #define CMD_MANUAL_OVERRIDE     0x1A  /* B→A: + motor(1) — user grabbed knob, auto-positioning stopped */
+#define CMD_LOOPER_CASCADE      0x1B  /* A→B: + enable(1) — enable/disable M0→M1 cascade */
+#define CMD_LOOPER_CASCADE_ACK  0x1C  /* B→A: + enable(1) + ok(1) — cascade state confirmed */
 #define CMD_NOTE_ON            0x30  /* + note(1) + velocity(1) */
 #define CMD_NOTE_OFF           0x31  /* + note(1) */
 #define CMD_SELECT_PRESET      0x32  /* + preset(1) */

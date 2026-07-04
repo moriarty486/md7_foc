@@ -15,6 +15,7 @@
 #include "comm/uart_comm_b.h"
 #include "core/cmd_protocol.h"
 #include "motor_control_b.h"
+#include "motor_cascade.h"
 #include "core/pin_config_b.h"
 #include "driver/uart.h"
 #include "driver/gpio.h"
@@ -76,6 +77,7 @@ static const cmd_info_t s_cmd_table[] = {
     {CMD_CALIBRATE_ZERO,    1},   /* CMD only */
     {CMD_SNAP_TO_ZERO,      2},   /* CMD + motor_mask */
     {CMD_BEAT_PULSE,        3},   /* CMD + step + velocity — haptic beat */
+    {CMD_LOOPER_CASCADE,    2},   /* CMD + enable (0/1) */
     {CMD_PING,              1},   /* CMD only */
 };
 
@@ -83,7 +85,7 @@ static const cmd_info_t s_cmd_table[] = {
 static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
 {
     if (cmd == CMD_PING) {
-        ESP_LOGI(TAG, "<<< HEARTBEAT ping from Board A, sending PONG >>>");
+        /* ESP_LOGI(TAG, "<<< HEARTBEAT ping from Board A, sending PONG >>>"); */
         uart_comm_b_send_response(CMD_PONG, NULL, 0);
         return;
     }
@@ -206,6 +208,22 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
             motor_control_haptic_pulse(1, strength);
             break;
         }
+        case CMD_LOOPER_CASCADE: {
+            /* Board A enables/disables M0→M1 cascade for drum looper */
+            bool enable = (data[0] != 0);
+            motor_cascade_set_active(enable);
+            if (enable) {
+                motor_control_set_detents(0, 4);
+                motor_control_set_detents(1, 16);
+                motor_control_set_mode(0, MOTOR_MODE_DETENT);
+                motor_control_set_mode(1, MOTOR_MODE_DETENT);
+            }
+            ESP_LOGI(TAG, "Looper cascade %s", enable ? "ENABLED" : "DISABLED");
+            /* Send ACK: [CMD, enable, ok=1] */
+            uint8_t ack[2] = { data[0], 1 };
+            uart_comm_b_send_response(CMD_LOOPER_CASCADE_ACK, ack, 2);
+            break;
+        }
         default:
             break;
         }
@@ -231,7 +249,7 @@ static void uart_event_task(void *pvParameters)
         if (len != 1) continue;
 
         s_dbg_bytes_rx++;
-        ESP_LOGI(TAG, "RX byte: 0x%02X", byte);
+        /* ESP_LOGI(TAG, "RX byte: 0x%02X", byte); */
 
         switch (s_rx_state) {
 
@@ -275,8 +293,7 @@ static void uart_event_task(void *pvParameters)
                 uint8_t *data_ptr = (cmd_data_len > 1) ? &cmd_buf[1] : NULL;
                 size_t  data_ln  = (cmd_data_len > 0) ? (cmd_data_len - 1) : 0;
 
-                ESP_LOGI(TAG, "RX frame OK cmd=0x%02X datalen=%u",
-                         cmd, (unsigned)data_ln);
+                /* ESP_LOGI(TAG, "RX frame OK cmd=0x%02X datalen=%u", cmd, (unsigned)data_ln); */
                 handle_command(cmd, data_ptr, data_ln);
             } else {
                 s_dbg_frames_cs_err++;

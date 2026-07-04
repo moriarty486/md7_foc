@@ -12,6 +12,7 @@
 #include "esp_log.h"
 #include "nvs.h"
 #include <math.h>
+#include <stdint.h>
 
 static const char *TAG = "MOTOR_CTRL";
 
@@ -131,6 +132,19 @@ float motor_control_get_haptic_voltage(uint8_t motor_idx)
 }
 
 /* ─────────────────────────────────────────────────
+ *  Cascade nudge (torque flick → detent catches)
+ * ───────────────────────────────────────────────── */
+void motor_control_cascade_nudge(uint8_t motor_idx, int8_t direction, uint8_t strength)
+{
+    if (motor_idx > 1 || strength > 100) return;
+    /* Torque impulse: strength% of max voltage for 50ms */
+    float voltage = (float)direction * (float)strength / 100.0f * 4.5f;
+    s_haptic_pulse_voltage[motor_idx] = voltage;
+    s_haptic_pulse_until[motor_idx] = esp_timer_get_time() + 50000;  /* 50ms */
+    ESP_LOGI(TAG, "Motor %u cascade nudge dir=%+d str=%u%%", motor_idx, direction, strength);
+}
+
+/* ─────────────────────────────────────────────────
  *  Detent configuration
  * ───────────────────────────────────────────────── */
 void motor_control_set_detents(uint8_t motor_idx, uint8_t detents)
@@ -138,6 +152,42 @@ void motor_control_set_detents(uint8_t motor_idx, uint8_t detents)
     if (motor_idx > 1 || detents < 1 || detents > 128) return;
     s_detents[motor_idx] = detents;
     ESP_LOGI(TAG, "Motor %u detents: %u", motor_idx, detents);
+}
+
+/* ─────────────────────────────────────────────────
+ *  Target override (for cascade, bypasses detent)
+ * ───────────────────────────────────────────────── */
+static int64_t s_override_until[2] = {0, 0};
+static float   s_override_angle[2] = {0.0f, 0.0f};
+
+void motor_control_override_angle(uint8_t motor_idx, uint16_t centideg,
+                                  uint32_t duration_ms)
+{
+    if (motor_idx > 1) return;
+    s_override_angle[motor_idx] = (float)centideg / 100.0f;
+    if (duration_ms == 0) {
+        s_override_until[motor_idx] = INT64_MAX;  /* indefinite */
+    } else {
+        s_override_until[motor_idx] = esp_timer_get_time() + (int64_t)duration_ms * 1000;
+    }
+}
+
+void motor_control_override_clear(uint8_t motor_idx)
+{
+    if (motor_idx > 1) return;
+    s_override_until[motor_idx] = 0;
+}
+
+bool motor_control_override_is_active(uint8_t motor_idx)
+{
+    if (motor_idx > 1) return false;
+    return esp_timer_get_time() < s_override_until[motor_idx];
+}
+
+float motor_control_get_override_angle(uint8_t motor_idx)
+{
+    if (motor_idx > 1) return 0.0f;
+    return s_override_angle[motor_idx];
 }
 
 /* ─────────────────────────────────────────────────

@@ -22,11 +22,30 @@ void motor_control_set_torque(uint8_t motor_idx, int8_t torque_pct);
 /** Trigger a one-shot haptic pulse (brief torque blip, auto-clears). */
 void motor_control_haptic_pulse(uint8_t motor_idx, int8_t strength);
 
+/** Cascade nudge: moves motor one detent forward (+direction) or back (-direction).
+ *  @param strength 0-100, use higher for wider detent spacing */
+void motor_control_cascade_nudge(uint8_t motor_idx, int8_t direction, uint8_t strength);
+
 /** Get active haptic voltage (call before move(), returns 0 if none). */
 float motor_control_get_haptic_voltage(uint8_t motor_idx);
 
 /** Set detent count for haptic notch spacing. */
 void motor_control_set_detents(uint8_t motor_idx, uint8_t detents);
+
+/** Temporarily override motor target angle (bypasses detent).
+ *  Motor switches to angle control for duration_ms, then reverts.
+ *  duration_ms=0 means hold until motor_control_override_clear(). */
+void motor_control_override_angle(uint8_t motor_idx, uint16_t centideg,
+                                  uint32_t duration_ms);
+
+/** Clear an indefinite override (duration_ms=0). */
+void motor_control_override_clear(uint8_t motor_idx);
+
+/** Called from main loop: returns true if override is active. */
+bool motor_control_override_is_active(uint8_t motor_idx);
+
+/** Get the override target angle in degrees (call only if active). */
+float motor_control_get_override_angle(uint8_t motor_idx);
 
 /** Read a single motor's current angle in degrees (0.0–360.0). */
 float motor_control_get_angle_deg(uint8_t motor_idx);
