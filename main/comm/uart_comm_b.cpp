@@ -38,7 +38,7 @@ static const char *TAG = "UART_COMM_B";
 #define UART_PORT           UART_NUM_1
 #define UART_TX_PIN         PIN_UART_TX     /* GPIO4 → Board A RX */
 #define UART_RX_PIN         PIN_UART_RX     /* GPIO16 ← Board A TX */
-#define UART_BAUD_DEFAULT   115200
+#define UART_BAUD_DEFAULT   460800
 #define UART_BUF_SIZE       1024
 
 /* ── Frame format — see uart_frame.h ─────────────── */
@@ -78,6 +78,7 @@ static const cmd_info_t s_cmd_table[] = {
     {CMD_SNAP_TO_ZERO,      2},   /* CMD + motor_mask */
     {CMD_BEAT_PULSE,        3},   /* CMD + step + velocity — haptic beat */
     {CMD_LOOPER_CASCADE,    2},   /* CMD + enable (0/1) */
+    {CMD_UART_TEST,         4},   /* CMD + seq_hi + seq_lo + (payload ≥ 1) — min len */
     {CMD_PING,              1},   /* CMD only */
 };
 
@@ -227,6 +228,13 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
         default:
             break;
         }
+        return;
+    }
+
+    /* UART test: echo back the exact payload with ACK command */
+    if (cmd == CMD_UART_TEST && data_len >= 2) {
+        uart_comm_b_send_response(CMD_UART_TEST_ACK, data, data_len);
+        printf("[TEST] echo seq=%d\n", (int)(data[0] | (data[1] << 8)));
         return;
     }
 

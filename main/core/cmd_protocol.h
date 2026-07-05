@@ -34,6 +34,8 @@
 #define CMD_MANUAL_OVERRIDE     0x1A  /* B→A: + motor(1) — user grabbed knob, auto-positioning stopped */
 #define CMD_LOOPER_CASCADE      0x1B  /* A→B: + enable(1) — enable/disable M0→M1 cascade */
 #define CMD_LOOPER_CASCADE_ACK  0x1C  /* B→A: + enable(1) + ok(1) — cascade state confirmed */
+#define CMD_UART_TEST          0x50  /* Board A→B: + seq(2) + payload(N) — echo back as CMD_UART_TEST_ACK */
+#define CMD_UART_TEST_ACK      0x51  /* Board B→A: + seq(2) + payload(N) — test echo reply */
 #define CMD_NOTE_ON            0x30  /* + note(1) + velocity(1) */
 #define CMD_NOTE_OFF           0x31  /* + note(1) */
 #define CMD_SELECT_PRESET      0x32  /* + preset(1) */

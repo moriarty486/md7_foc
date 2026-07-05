@@ -505,7 +505,7 @@ extern "C" void app_main(void)
      *  RX=GPIO16 ← Board A TX (GPIO3)
      *  TX=GPIO4  → Board A RX (GPIO46)
      * ───────────────────────────────────────────────────── */
-    uart_comm_b_init(115200);
+    uart_comm_b_init(460800);
     motor_cascade_init();
 
     /* ─────────────────────────────────────────────────────
