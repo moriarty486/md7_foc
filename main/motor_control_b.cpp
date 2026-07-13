@@ -384,3 +384,37 @@ void motor_control_set_target_angle(uint8_t motor_idx, uint16_t centidegrees)
     ESP_LOGD(TAG, "Motor %u → %.2f° (centideg=%u)", motor_idx,
              (double)target_deg, centidegrees);
 }
+
+/* ─────────────────────────────────────────────────
+ *  Relative-angle move (direction-aware)
+ * ───────────────────────────────────────────────── */
+void motor_control_move_delta(uint8_t motor_idx, float delta_deg)
+{
+    if (motor_idx > 1) return;
+
+    BLDCMotor *m = (motor_idx == 0) ? &motor0 : &motor1;
+    float delta_rad = delta_deg * (float)M_PI / 180.0f;
+
+    /* Always move from current shaft position in the specified direction.
+     * No shortest-path shortcut — the caller guarantees the direction. */
+    m->target = m->shaft_angle + delta_rad;
+    m->controller = MotionControlType::angle;
+}
+
+/* ─────────────────────────────────────────────────
+ *  Release motor from angle-control → detent mode
+ * ───────────────────────────────────────────────── */
+void motor_control_release_to_detent(uint8_t motor_idx)
+{
+    if (motor_idx > 1) return;
+
+    BLDCMotor *m = (motor_idx == 0) ? &motor0 : &motor1;
+
+    /* Only switch if currently in angle-control (don't disrupt other modes) */
+    if (m->controller == MotionControlType::angle) {
+        m->controller = MotionControlType::torque;
+        m->torque_controller = TorqueControlType::voltage;
+        m->target = 0.0f;
+        ESP_LOGI(TAG, "Motor %u released → detent mode", motor_idx);
+    }
+}

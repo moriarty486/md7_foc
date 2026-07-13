@@ -32,6 +32,21 @@ extern bool s_m0_octave_frozen;
 extern int64_t s_m0_override_ts;
 extern bool s_m0_new_target;
 
+/* ── Beat-pulse tracking (for PLAY→PAUSE motor release) ── */
+static uint8_t  s_prev_beat_step = 0xFF;  /* 0xFF = uninitialised */
+static int64_t  s_last_beat_us   = 0;
+
+int64_t uart_comm_b_last_beat_us(void)
+{
+    return s_last_beat_us;
+}
+
+void uart_comm_b_reset_beat_tracking(void)
+{
+    s_prev_beat_step = 0xFF;
+    s_last_beat_us   = 0;
+}
+
 static const char *TAG = "UART_COMM_B";
 
 /* ── UART configuration ──────────────────────────── */
@@ -197,16 +212,33 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
             break;
         }
         case CMD_BEAT_PULSE: {
-            /* Board A forwards sequencer beat → brief haptic pulse on M1.
-             * data[0] = step (0-15), data[1] = velocity (0-127) */
+            /* Board A forwards sequencer beat step during PLAY mode.
+             * Only M1 is positioned here — the cascade (motor_cascade.cpp)
+             * automatically mirrors M1→M0 so both motors track the grid.
+             * data[0] = step (0-15), data[1] = velocity (0-127, unused) */
             uint8_t step     = data[0];
-            uint8_t velocity = data[1];
-            ESP_LOGI(TAG, "[SYNC] BEAT step=%d vel=%d → M1 haptic pulse", step, velocity);
-            /* Trigger a one-shot haptic pulse — main loop applies & clears */
-            extern void motor_control_haptic_pulse(uint8_t motor_idx, int8_t strength);
-            int8_t strength = (int8_t)((velocity * 70) / 127);  /* 0-70% */
-            if (strength < 12) strength = 12;
-            motor_control_haptic_pulse(1, strength);
+
+            if (motor_cascade_is_active()) {
+                /* M1: step notch = 15 - step (clockwise → ascending, matches UI) */
+                uint8_t m1_notch = 15 - step;
+
+                if (s_prev_beat_step == 0xFF) {
+                    /* First beat: absolute position */
+                    uint16_t m1_angle = (uint16_t)(m1_notch * 2250);
+                    motor_control_set_target_angle(1, m1_angle);
+                } else {
+                    /* Sequential: always CCW by step_delta × 22.5° */
+                    int step_delta = (int)step - (int)s_prev_beat_step;
+                    if (step_delta <= -15) step_delta += 16;   /* wrap 0←15 */
+                    if (step_delta <= 0)  step_delta  = 1;     /* always forward */
+                    motor_control_move_delta(1, -(float)step_delta * 22.5f);
+                }
+                s_prev_beat_step = step;
+                s_last_beat_us   = esp_timer_get_time();
+
+                ESP_LOGI(TAG, "[SYNC] BEAT step=%d → M1 notch %d (%.0f°)",
+                         step, m1_notch, (double)(m1_notch * 22.5f));
+            }
             break;
         }
         case CMD_LOOPER_CASCADE: {

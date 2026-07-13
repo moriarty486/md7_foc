@@ -64,9 +64,17 @@ void motor_control_snap_to_zero(uint8_t motor_mask);  /* 0x01=M0, 0x02=M1, 0x03=
 void motor_control_snap_both_to_zero(void);
 
 /** Move a motor to a target angle (centi-degrees, 0.01° resolution).
- *  Uses angle-control mode for smooth positioning, then restores
- *  the previous motor mode.  Blocking call (~500ms settle time). */
+ *  Uses angle-control mode with shortest-path rotation. */
 void motor_control_set_target_angle(uint8_t motor_idx, uint16_t centidegrees);
+
+/** Move a motor by a relative delta angle (degrees, positive=CW, negative=CCW).
+ *  Always rotates in the specified direction — no shortest-path shortcut.
+ *  Switches motor to angle-control mode. */
+void motor_control_move_delta(uint8_t motor_idx, float delta_deg);
+
+/** Release a motor from angle-control back to detent mode.
+ *  Restores the physical detent spring haptics so the user can turn the knob. */
+void motor_control_release_to_detent(uint8_t motor_idx);
 
 /** Get the current motor mode for a motor. */
 motor_mode_t motor_control_get_mode(uint8_t motor_idx);

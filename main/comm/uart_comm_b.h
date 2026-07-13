@@ -53,6 +53,19 @@ esp_err_t uart_comm_b_send_response(uint8_t cmd, const uint8_t *data,
 esp_err_t uart_comm_b_send_command(uint8_t cmd, const uint8_t *data,
                                    size_t len);
 
+/**
+ * Get the timestamp (us) of the last received BEAT_PULSE.
+ * Returns 0 if no beat has ever been received.
+ * Used by the main loop to detect PLAY→PAUSE and release motors.
+ */
+int64_t uart_comm_b_last_beat_us(void);
+
+/**
+ * Reset beat-pulse tracking state (prev step → uninitialised).
+ * Call when releasing motors back to detent after a beat timeout.
+ */
+void uart_comm_b_reset_beat_tracking(void);
+
 #ifdef __cplusplus
 }
 #endif
