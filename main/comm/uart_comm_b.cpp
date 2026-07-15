@@ -219,20 +219,13 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
             uint8_t step     = data[0];
 
             if (motor_cascade_is_active()) {
-                /* M1: step notch = 15 - step (clockwise → ascending, matches UI) */
+                /* M1: step notch = 15 - step (clockwise → ascending, matches UI).
+                 * Always use absolute positioning — shortest path is correct for
+                 * sequential beats and handles catch-up after user grab. */
                 uint8_t m1_notch = 15 - step;
+                uint16_t m1_angle = (uint16_t)(m1_notch * 2250);
+                motor_control_set_target_angle(1, m1_angle);
 
-                if (s_prev_beat_step == 0xFF) {
-                    /* First beat: absolute position */
-                    uint16_t m1_angle = (uint16_t)(m1_notch * 2250);
-                    motor_control_set_target_angle(1, m1_angle);
-                } else {
-                    /* Sequential: always CCW by step_delta × 22.5° */
-                    int step_delta = (int)step - (int)s_prev_beat_step;
-                    if (step_delta <= -15) step_delta += 16;   /* wrap 0←15 */
-                    if (step_delta <= 0)  step_delta  = 1;     /* always forward */
-                    motor_control_move_delta(1, -(float)step_delta * 22.5f);
-                }
                 s_prev_beat_step = step;
                 s_last_beat_us   = esp_timer_get_time();
 

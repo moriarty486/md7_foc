@@ -350,22 +350,6 @@ static void motor0_knob_task(void *arg)
             motor_cascade_update(m0_notch, m1_notch, m0_det, m1_det,
                                  &m1_notch, &cascade_changed);
 
-            /* ── PLAY→PAUSE beat timeout: release motors to detent ──
-             * When no BEAT_PULSE received for 500ms while cascade is active,
-             * switch motors back from angle-control to detent mode so the
-             * user can turn the knobs again.  On next PLAY the first beat
-             * re-positions the motors. */
-            if (motor_cascade_is_active()) {
-                int64_t last_beat = uart_comm_b_last_beat_us();
-                if (last_beat != 0 &&
-                    (esp_timer_get_time() - last_beat) > 500000) {
-                    motor_control_release_to_detent(0);
-                    motor_control_release_to_detent(1);
-                    uart_comm_b_reset_beat_tracking();
-                    ESP_LOGI(TAG, "Beat timeout — motors released to detent");
-                }
-            }
-
             uint8_t payload[7] = {
                 (uint8_t)(a0 >> 8), (uint8_t)(a0 & 0xFF),
                 (uint8_t)(a1 >> 8), (uint8_t)(a1 & 0xFF),
