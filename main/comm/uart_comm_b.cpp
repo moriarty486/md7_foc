@@ -212,25 +212,17 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
             break;
         }
         case CMD_BEAT_PULSE: {
-            /* Board A forwards sequencer beat step during PLAY mode.
-             * Only M1 is positioned here — the cascade (motor_cascade.cpp)
-             * automatically mirrors M1→M0 so both motors track the grid.
+            /* Nudge-based PLAY: gentle CCW torque pulse pushes M1 to next notch.
+             * Detent spring catches it.  User's finger easily overcomes the nudge
+             * → M1 stops → Board A detects no movement → silence.
              * data[0] = step (0-15), data[1] = velocity (0-127, unused) */
-            uint8_t step     = data[0];
-
             if (motor_cascade_is_active()) {
-                /* M1: step notch = 15 - step (clockwise → ascending, matches UI).
-                 * Always use absolute positioning — shortest path is correct for
-                 * sequential beats and handles catch-up after user grab. */
-                uint8_t m1_notch = 15 - step;
-                uint16_t m1_angle = (uint16_t)(m1_notch * 2250);
-                motor_control_set_target_angle(1, m1_angle);
+                /* CCW nudge at 35% strength — overcomes detent spring,
+                 * but weak enough for a finger to stop. */
+                motor_control_cascade_nudge(1, -1, 35);
+                s_last_beat_us = esp_timer_get_time();
 
-                s_prev_beat_step = step;
-                s_last_beat_us   = esp_timer_get_time();
-
-                ESP_LOGI(TAG, "[SYNC] BEAT step=%d → M1 notch %d (%.0f°)",
-                         step, m1_notch, (double)(m1_notch * 22.5f));
+                ESP_LOGI(TAG, "[SYNC] BEAT nudge CCW");
             }
             break;
         }
