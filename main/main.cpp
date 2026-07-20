@@ -52,7 +52,8 @@ static const char *TAG = "FOC";
 
 /* ── Knob state ────────────────────────────────────────────────── */
 static int8_t   s_last_octave   = 0;
-float   s_angle_offset[2] = {0.0f, 0.0f};  /* zero‑point calibration per motor (non-static for motor_control_b.cpp) */
+float   s_angle_offset[2] = {0.0f, 0.0f};  /* zero‑point calibration — in sensor_direction space (FOC) */
+static float s_sensor_offset[2] = {0.0f, 0.0f};  /* same calibration — in raw sensor space (phase-wire-agnostic) */
 
 /* ── Shared haptic torque ──────────────────────────────────────
  *  Computes spring + notch torque for a detent knob.
@@ -316,45 +317,51 @@ static void motor0_knob_task(void *arg)
             }
         }
 
-        /* ── Periodic status packet: both angles + octave every 80ms ─── */
+        /* ── Periodic status packet: both angles + octave every 5ms ─── */
         static uint32_t s_last_status_ms = 0;
         if ((now_ms - s_last_status_ms) >= 5) {
             s_last_status_ms = now_ms;
 
-            /* Read normalized calibrated angles, force to [0,360) */
-            float m0_deg = a * 180.0f / (float)M_PI;
-            if (m0_deg < 0.0f) m0_deg += 360.0f;
-            float m1_raw = (motor1.shaft_angle - s_angle_offset[1]) * 180.0f / (float)M_PI;
-            float m1_deg = fmodf(m1_raw, 360.0f);
-            if (m1_deg < 0.0f) m1_deg += 360.0f;
-            uint16_t a0 = (uint16_t)(m0_deg * 100.0f);
-            uint16_t a1 = (uint16_t)(m1_deg * 100.0f);
-
-            /* Compute notch positions with hysteresis — only change when
-             * the angle is clearly past midpoint, not at the exact boundary.
-             * This matches the physical detent click feel. */
             int m0_det = (int)s_detents[0];
             int m1_det = (int)s_detents[1];
             float m0_step = 360.0f / (float)m0_det;
             float m1_step = 360.0f / (float)m1_det;
-            /* Use roundf to snap to nearest notch center, not floor at boundary */
-            int m0_notch_raw = (int)roundf(m0_deg / m0_step) % m0_det;
-            int m1_notch_raw = (int)roundf(m1_deg / m1_step) % m1_det;
-            if (m0_notch_raw < 0) m0_notch_raw += m0_det;
-            if (m1_notch_raw < 0) m1_notch_raw += m1_det;
-            uint8_t m0_notch = (uint8_t)m0_notch_raw;
-            uint8_t m1_notch = (uint8_t)m1_notch_raw;
 
-            /* ── M0→M1 cascade (explicit protocol from Board A) ── */
+            /* ── FOC-space: angles + cascade (phase-dependent, matches SET_ANGLE) ── */
+            float m0_foc_deg = a * 180.0f / (float)M_PI;
+            if (m0_foc_deg < 0.0f) m0_foc_deg += 360.0f;
+            float m1_foc_raw = (motor1.shaft_angle - s_angle_offset[1]) * 180.0f / (float)M_PI;
+            float m1_foc_deg = fmodf(m1_foc_raw, 360.0f);
+            if (m1_foc_deg < 0.0f) m1_foc_deg += 360.0f;
+            uint16_t a0 = (uint16_t)(m0_foc_deg * 100.0f);
+            uint16_t a1 = (uint16_t)(m1_foc_deg * 100.0f);
+
+            int m0_notch_foc = (int)roundf(m0_foc_deg / m0_step) % m0_det;
+            int m1_notch_foc = (int)roundf(m1_foc_deg / m1_step) % m1_det;
+            if (m0_notch_foc < 0) m0_notch_foc += m0_det;
+            if (m1_notch_foc < 0) m1_notch_foc += m1_det;
+
+            /* ── M0→M1 cascade (uses FOC-space notches) ── */
             bool cascade_changed;
-            motor_cascade_update(m0_notch, m1_notch, m0_det, m1_det,
-                                 &m1_notch, &cascade_changed);
+            uint8_t m1_foc_out = (uint8_t)m1_notch_foc;
+            motor_cascade_update((uint8_t)m0_notch_foc, m1_foc_out, m0_det, m1_det,
+                                 &m1_foc_out, &cascade_changed);
+
+            /* ── Raw-sensor notches for Board A menu browsing (phase-wire-agnostic) ── */
+            float m0_sensor_deg = (sensor0.getSensorAngle() - s_sensor_offset[0]) * 180.0f / (float)M_PI;
+            float m1_sensor_deg = (sensor1.getSensorAngle() - s_sensor_offset[1]) * 180.0f / (float)M_PI;
+            if (m0_sensor_deg < 0.0f) m0_sensor_deg += 360.0f;
+            if (m1_sensor_deg < 0.0f) m1_sensor_deg += 360.0f;
+            int m0_notch_sensor = (int)roundf(m0_sensor_deg / m0_step) % m0_det;
+            int m1_notch_sensor = (int)roundf(m1_sensor_deg / m1_step) % m1_det;
+            if (m0_notch_sensor < 0) m0_notch_sensor += m0_det;
+            if (m1_notch_sensor < 0) m1_notch_sensor += m1_det;
 
             uint8_t payload[7] = {
                 (uint8_t)(a0 >> 8), (uint8_t)(a0 & 0xFF),
                 (uint8_t)(a1 >> 8), (uint8_t)(a1 & 0xFF),
                 (uint8_t)current_octave,
-                m0_notch, m1_notch
+                (uint8_t)m0_notch_sensor, (uint8_t)m1_notch_sensor
             };
             uart_comm_b_send_command(CMD_MOTOR_STATUS, payload, 7);
         }
@@ -602,11 +609,15 @@ extern "C" void app_main(void)
     bool loaded = false;
     nvs_handle_t nvs_h;
     if (nvs_open("motor_cal", NVS_READONLY, &nvs_h) == ESP_OK) {
-        int32_t m0_raw, m1_raw;
+        int32_t m0_raw, m1_raw, s0_raw, s1_raw;
         if (nvs_get_i32(nvs_h, "offset_m0", &m0_raw) == ESP_OK &&
-            nvs_get_i32(nvs_h, "offset_m1", &m1_raw) == ESP_OK) {
-            s_angle_offset[0] = *(float *)&m0_raw;
-            s_angle_offset[1] = *(float *)&m1_raw;
+            nvs_get_i32(nvs_h, "offset_m1", &m1_raw) == ESP_OK &&
+            nvs_get_i32(nvs_h, "sensor_m0", &s0_raw) == ESP_OK &&
+            nvs_get_i32(nvs_h, "sensor_m1", &s1_raw) == ESP_OK) {
+            s_angle_offset[0]  = *(float *)&m0_raw;
+            s_angle_offset[1]  = *(float *)&m1_raw;
+            s_sensor_offset[0] = *(float *)&s0_raw;
+            s_sensor_offset[1] = *(float *)&s1_raw;
             loaded = true;
             ESP_LOGI(TAG, "NVS: loaded calibration M0=%.2f° M1=%.2f°",
                      (double)(s_angle_offset[0] * 180.0f / M_PI),
@@ -619,8 +630,21 @@ extern "C" void app_main(void)
         if (s_angle_offset[0] < 0.0f) s_angle_offset[0] += 2.0f * (float)M_PI;
         s_angle_offset[1] = fmodf(motor1.shaft_angle, 2.0f * (float)M_PI);
         if (s_angle_offset[1] < 0.0f) s_angle_offset[1] += 2.0f * (float)M_PI;
+        /* Raw sensor offsets — phase-wire-agnostic */
+        s_sensor_offset[0] = sensor0.getSensorAngle();
+        s_sensor_offset[1] = sensor1.getSensorAngle();
         ESP_LOGI(TAG, "NVS: no saved cal — using power-on position");
     }
+
+    /* ── Log calibration summary after initFOC ── */
+    ESP_LOGI(TAG, "CAL: %s  M0 sensor_dir=%d  M1 sensor_dir=%d",
+             loaded ? "NVS" : "fresh",
+             (int)motor0.sensor_direction, (int)motor1.sensor_direction);
+    ESP_LOGI(TAG, "CAL: M0 FOC=%.1f° sensor=%.1f°  M1 FOC=%.1f° sensor=%.1f°",
+             (double)(s_angle_offset[0] * 180.0f / M_PI),
+             (double)(s_sensor_offset[0] * 180.0f / M_PI),
+             (double)(s_angle_offset[1] * 180.0f / M_PI),
+             (double)(s_sensor_offset[1] * 180.0f / M_PI));
 
     /* Zero torque at idle; haptic tasks override per mode. */
     motor1.target = 0.0f;
@@ -640,6 +664,8 @@ extern "C" void app_main(void)
         'Z', [](char *) {
             s_angle_offset[0] = motor0.shaft_angle;
             s_angle_offset[1] = motor1.shaft_angle;
+            s_sensor_offset[0] = sensor0.getSensorAngle();  /* raw sensor — phase-wire-agnostic */
+            s_sensor_offset[1] = sensor1.getSensorAngle();
         }, (char *)"calibrate zero");
 
     xTaskCreatePinnedToCore(motor0_knob_task, "motor0_knob",
