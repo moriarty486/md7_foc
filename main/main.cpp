@@ -188,7 +188,7 @@ static void motor0_knob_task(void *arg)
         bool near_boundary = (fabsf(dist_from_center) > (step_rad * 0.5f - 0.052f));
         int8_t new_oct;
         if (!near_boundary) {
-            new_oct = -(int8_t)raw;      /* negated: turning CCW → +octave */
+            new_oct = (int8_t)raw;      /* CCW → +octave */
         } else {
             new_oct = current_octave;  /* stay in current region */
         }
@@ -310,7 +310,7 @@ static void motor0_knob_task(void *arg)
                 s_debounce_oct = -99;
 
                 /* Log the detent angle: raw = -new_oct, detent = raw × 72° */
-                float det_deg = -(float)new_oct * 72.0f;
+                float det_deg = (float)new_oct * 72.0f;
                 if (det_deg < 0.0f) det_deg += 360.0f;
                 ESP_LOGI(TAG, "Octave %+d → detent %.0f°", new_oct,
                          (double)det_deg);
@@ -347,15 +347,20 @@ static void motor0_knob_task(void *arg)
             motor_cascade_update((uint8_t)m0_notch_foc, m1_foc_out, m0_det, m1_det,
                                  &m1_foc_out, &cascade_changed);
 
-            /* ── Raw-sensor notches for Board A menu browsing (phase-wire-agnostic) ── */
-            float m0_sensor_deg = (sensor0.getSensorAngle() - s_sensor_offset[0]) * 180.0f / (float)M_PI;
-            float m1_sensor_deg = (sensor1.getSensorAngle() - s_sensor_offset[1]) * 180.0f / (float)M_PI;
-            if (m0_sensor_deg < 0.0f) m0_sensor_deg += 360.0f;
-            if (m1_sensor_deg < 0.0f) m1_sensor_deg += 360.0f;
-            int m0_notch_sensor = (int)roundf(m0_sensor_deg / m0_step) % m0_det;
-            int m1_notch_sensor = (int)roundf(m1_sensor_deg / m1_step) % m1_det;
-            if (m0_notch_sensor < 0) m0_notch_sensor += m0_det;
-            if (m1_notch_sensor < 0) m1_notch_sensor += m1_det;
+            /* ── Raw-sensor notches for Board A menu browsing (phase-wire-agnostic).
+             *  When sensor_direction = -1, FOC angle moves opposite to raw sensor,
+             *  so invert the notch index.  No extra SPI reads — avoids cross-core
+             *  contention on SPI3 (M1 sensor accessed from both cores). ── */
+            int m0_notch_sensor = m0_notch_foc;
+            int m1_notch_sensor = m1_notch_foc;
+            if ((int)motor0.sensor_direction < 0) {
+                m0_notch_sensor = (m0_det - 1) - m0_notch_sensor;
+                if (m0_notch_sensor < 0) m0_notch_sensor += m0_det;
+            }
+            if ((int)motor1.sensor_direction < 0) {
+                m1_notch_sensor = (m1_det - 1) - m1_notch_sensor;
+                if (m1_notch_sensor < 0) m1_notch_sensor += m1_det;
+            }
 
             uint8_t payload[7] = {
                 (uint8_t)(a0 >> 8), (uint8_t)(a0 & 0xFF),

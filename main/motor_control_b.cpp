@@ -362,12 +362,6 @@ void motor_control_set_target_angle(uint8_t motor_idx, uint16_t centidegrees)
     float target_deg = (float)centidegrees / 100.0f;
     float target_rad = target_deg * (float)M_PI / 180.0f;
 
-    /* Apply sensor_direction: convert physical target to FOC space.
-     * sensor_direction = -1 when phase wires swapped → FOC angle inverted. */
-    int8_t sdir = (int8_t)m->sensor_direction;
-    if (sdir != 1 && sdir != -1) sdir = 1;  /* fallback: not yet initialised */
-    target_rad *= (float)sdir;
-
     /* Shortest-path: compute the shortest angular distance in calibrated
      * (normalised) space, then apply to the raw shaft angle to preserve
      * the accumulated turn count.  Avoids the motor taking the long way
