@@ -347,26 +347,11 @@ static void motor0_knob_task(void *arg)
             motor_cascade_update((uint8_t)m0_notch_foc, m1_foc_out, m0_det, m1_det,
                                  &m1_foc_out, &cascade_changed);
 
-            /* ── Raw-sensor notches for Board A menu browsing (phase-wire-agnostic).
-             *  When sensor_direction = -1, FOC angle moves opposite to raw sensor,
-             *  so invert the notch index.  No extra SPI reads — avoids cross-core
-             *  contention on SPI3 (M1 sensor accessed from both cores). ── */
-            int m0_notch_sensor = m0_notch_foc;
-            int m1_notch_sensor = m1_notch_foc;
-            if ((int)motor0.sensor_direction < 0) {
-                m0_notch_sensor = (m0_det - 1) - m0_notch_sensor;
-                if (m0_notch_sensor < 0) m0_notch_sensor += m0_det;
-            }
-            if ((int)motor1.sensor_direction < 0) {
-                m1_notch_sensor = (m1_det - 1) - m1_notch_sensor;
-                if (m1_notch_sensor < 0) m1_notch_sensor += m1_det;
-            }
-
             uint8_t payload[7] = {
                 (uint8_t)(a0 >> 8), (uint8_t)(a0 & 0xFF),
                 (uint8_t)(a1 >> 8), (uint8_t)(a1 & 0xFF),
                 (uint8_t)current_octave,
-                (uint8_t)m0_notch_sensor, (uint8_t)m1_notch_sensor
+                (uint8_t)m0_notch_foc, (uint8_t)m1_notch_foc
             };
             uart_comm_b_send_command(CMD_MOTOR_STATUS, payload, 7);
         }

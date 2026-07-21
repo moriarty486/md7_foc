@@ -219,10 +219,10 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
             if (motor_cascade_is_active()) {
                 /* CCW nudge at 35% strength — overcomes detent spring,
                  * but weak enough for a finger to stop. */
-                motor_control_cascade_nudge(1, -1, 35);
+                motor_control_cascade_nudge(1, 1, 35);
                 s_last_beat_us = esp_timer_get_time();
 
-                ESP_LOGI(TAG, "[SYNC] BEAT nudge CCW");
+                ESP_LOGI(TAG, "[SYNC] BEAT nudge CW");
             }
             break;
         }
