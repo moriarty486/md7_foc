@@ -428,30 +428,10 @@ static void motor1_disc_task(void *arg)
             motor1.target = torque;
             }
         } else if (motor_control_get_mode(1) == MOTOR_MODE_SPRING_RETURN) {
-            /* ── Spring-return to zero ───────────────────
-             *  Torque proportional to angular displacement
-             *  from calibrated zero, plus velocity damping.
-             *  Used for mod wheels and split-zone knobs.   */
-            float raw_angle = motor1.shaft_angle;
-            float angle     = raw_angle - s_angle_offset[1];
-            float velocity  = motor1.shaft_velocity;
-            #define SPRING_RETURN_K   1.5f   /* spring stiffness (N·m/rad) */
-            #define SPRING_RETURN_D   0.6f   /* damping (N·m·s/rad) */
-
-            /* Normalise angle to [-PI, PI] */
-            float a = fmodf(angle, 2.0f * (float)M_PI);
-            if (a >  (float)M_PI) a -= 2.0f * (float)M_PI;
-            if (a < -(float)M_PI) a += 2.0f * (float)M_PI;
-
-            /* Spring torque toward zero */
-            float torque = -SPRING_RETURN_K * a - SPRING_RETURN_D * velocity;
-
-            /* Anti-stiction: if near zero and slow, fully stop */
-            if (fabsf(a) < 0.03f && fabsf(velocity) < 0.3f) {
-                torque = 0.0f;
-            }
-
-            motor1.target = torque;
+            /* ── Angle-control return to calibrated zero ── */
+            motor1.controller = MotionControlType::angle;
+            motor1.P_angle.P = 20.0f;
+            motor1.target = s_angle_offset[1];  /* FOC shaft angle at calibrated zero */
         } else {
             /* END_STOP fallback: velocity damping */
             float vel = motor1.shaft_velocity;
@@ -601,14 +581,19 @@ extern "C" void app_main(void)
     if (nvs_open("motor_cal", NVS_READONLY, &nvs_h) == ESP_OK) {
         int32_t m0_raw, m1_raw, s0_raw, s1_raw;
         if (nvs_get_i32(nvs_h, "offset_m0", &m0_raw) == ESP_OK &&
-            nvs_get_i32(nvs_h, "offset_m1", &m1_raw) == ESP_OK &&
-            nvs_get_i32(nvs_h, "sensor_m0", &s0_raw) == ESP_OK &&
-            nvs_get_i32(nvs_h, "sensor_m1", &s1_raw) == ESP_OK) {
+            nvs_get_i32(nvs_h, "offset_m1", &m1_raw) == ESP_OK) {
             s_angle_offset[0]  = *(float *)&m0_raw;
             s_angle_offset[1]  = *(float *)&m1_raw;
-            s_sensor_offset[0] = *(float *)&s0_raw;
-            s_sensor_offset[1] = *(float *)&s1_raw;
             loaded = true;
+            /* Sensor offsets are optional — use current reading if not stored */
+            if (nvs_get_i32(nvs_h, "sensor_m0", &s0_raw) == ESP_OK &&
+                nvs_get_i32(nvs_h, "sensor_m1", &s1_raw) == ESP_OK) {
+                s_sensor_offset[0] = *(float *)&s0_raw;
+                s_sensor_offset[1] = *(float *)&s1_raw;
+            } else {
+                s_sensor_offset[0] = sensor0.getSensorAngle();
+                s_sensor_offset[1] = sensor1.getSensorAngle();
+            }
             ESP_LOGI(TAG, "NVS: loaded calibration M0=%.2f° M1=%.2f°",
                      (double)(s_angle_offset[0] * 180.0f / M_PI),
                      (double)(s_angle_offset[1] * 180.0f / M_PI));
