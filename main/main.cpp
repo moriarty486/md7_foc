@@ -45,7 +45,7 @@ static const char *TAG = "FOC";
  * ───────────────────────────────────────────────────────────────── */
 #define KNOB_SPRING_STRENGTH    1.8f             /* V — strong pull overcomes stiction */
 #define KNOB_NOTCH_STRENGTH     0.18f            /* V — detent click at boundaries   */
-#define KNOB_DAMPING            0.18f            /* V/(rad/s) — light damping        */
+#define KNOB_DAMPING            0.05f            /* V/(rad/s) — reduced for new motor batch */
 #define KNOB_STEP_RAD           ((2.0f * (float)M_PI) / 5.0f)  /* 72° per octave, 5 equal regions */
 #define KNOB_RESEND_MS          200              /* periodic re-send interval         */
 #define KNOB_NOTCH_WIDTH        0.15f            /* rad — width of each boundary notch */
@@ -83,13 +83,7 @@ static float compute_detent_torque(float a, float velocity, int detents,
     /* Linear spring toward region centre */
     float error         = a - region_center;
     float spring_torque = -KNOB_SPRING_STRENGTH * error;
-
-    /* Anti-stiction nudge — only near centre at low velocity */
-    if (fabsf(velocity) < 0.5f && fabsf(error) > 0.01f) {
-        if (fabsf(spring_torque) < 0.5f) {
-            spring_torque = (error > 0.0f) ? -0.5f : 0.5f;
-        }
-    }
+    float damp          = KNOB_DAMPING * velocity;
 
     /* Detent notches at region boundaries */
     float notch_torque = 0.0f;
@@ -102,7 +96,7 @@ static float compute_detent_torque(float a, float velocity, int detents,
         }
     }
 
-    return spring_torque + notch_torque - KNOB_DAMPING * velocity;
+    return spring_torque + notch_torque - damp;
 }
 
 /* ── Auto-positioning state (M0 note-tracking from Board A) ── */
@@ -177,7 +171,7 @@ static void motor0_knob_task(void *arg)
         if (a < -(float)M_PI) a += 2.0f * (float)M_PI;
 
         /* ── Compute detent torque + region info ────── */
-        int raw;
+        int raw;//hello
         float region_center;
         float detent_torque = compute_detent_torque(a, velocity,
                                     (int)s_detents[0], &raw, &region_center);
