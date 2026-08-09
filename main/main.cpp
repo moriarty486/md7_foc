@@ -52,8 +52,12 @@ static const char *TAG = "FOC";
 
 /* ── Knob state ────────────────────────────────────────────────── */
 static int8_t   s_last_octave   = 0;
-float   s_angle_offset[2] = {0.0f, 0.0f};  /* zero‑point calibration — in sensor_direction space (FOC) */
-static float s_sensor_offset[2] = {0.0f, 0.0f};  /* same calibration — in raw sensor space (phase-wire-agnostic) */
+float   s_angle_offset[2] = {0.0f, 0.0f};  /* zero‑point calibration */
+static float s_sensor_offset[2] = {0.0f, 0.0f};
+
+/* ── Spring target hold (from motor_control_b.cpp) ── */
+extern float s_spring_target_rad[2];
+extern bool  s_spring_target_active[2];
 
 /* ── Shared haptic torque ──────────────────────────────────────
  *  Computes spring + notch torque for a detent knob.
@@ -189,11 +193,9 @@ static void motor0_knob_task(void *arg)
 
         /* Torque computation — detent hold or spring-target tracking */
         float torque;
-        if (s_m0_auto_positioning) {
-            /* Hold at target using the SAME detent spring algorithm
-             * as manual octave switching — detents=1, single spring
-             * toward s_m0_auto_target_rad, zero notch boundaries. */
-            float err = a - s_m0_auto_target_rad;
+        if (s_spring_target_active[0]) {
+            /* Hold at target using detent spring (same as octave switch) */
+            float err = a - s_spring_target_rad[0];
             while (err >  (float)M_PI) err -= 2.0f * (float)M_PI;
             while (err < -(float)M_PI) err += 2.0f * (float)M_PI;
             torque = compute_detent_torque(err, velocity, 1, NULL, NULL);
@@ -209,10 +211,9 @@ static void motor0_knob_task(void *arg)
             /* Cascade override: angle control for M0 (wide detents) */
             if (motor_control_override_is_active(0)) {
                 float target_deg = motor_control_get_override_angle(0);
-                float target_rad = target_deg * (float)M_PI / 180.0f + s_angle_offset[0];
-                motor0.controller = MotionControlType::angle;
-                motor0.P_angle.P = 20.0f;
-                motor0.target = target_rad;
+                s_spring_target_rad[0]    = target_deg * (float)M_PI / 180.0f;
+                s_spring_target_active[0] = true;
+                motor0.target = 0.0f;
                 motor0.move();
             } else {
                 torque = detent_torque;
@@ -234,7 +235,7 @@ static void motor0_knob_task(void *arg)
          *  (error increasing or sustained).  Only accumulates when the
          *  knob is being pulled AWAY from the target, not during normal
          *  motor transit toward it. */
-        if (s_m0_auto_positioning) {
+        if (s_spring_target_active[0]) {
             /* New target from Board A → reset error history so the first
              * comparison doesn't see a spurious "increase" from the old note. */
             if (s_m0_new_target) {
@@ -294,7 +295,7 @@ static void motor0_knob_task(void *arg)
          *  so octave detection would report garbage values. */
         uint32_t now_ms = esp_timer_get_time() / 1000;
 
-        if (!s_m0_auto_positioning && !s_m0_octave_frozen
+        if (!s_spring_target_active[0] && !s_m0_octave_frozen
             && motor_control_get_mode(0) == MOTOR_MODE_DETENT
             && !motor_cascade_is_active()
             && new_oct != current_octave) {
@@ -400,19 +401,29 @@ static void motor1_disc_task(void *arg)
         motor1.loopFOC();
 
         /* Respect FREE_SPIN mode — zero torque, no damping */
-        /* Also skip when in angle-control mode (e.g. snap-to-zero) */
-        if (motor1.controller == MotionControlType::angle) {
-            /* Let external angle control handle movement — no override */
+        if (s_spring_target_active[1]) {
+            /* Spring hold toward target (replaces angle PID) */
+            float raw_angle = motor1.shaft_angle;
+            float angle     = raw_angle - s_angle_offset[1];
+            float a = fmodf(angle, 2.0f * (float)M_PI);
+            if (a >  (float)M_PI) a -= 2.0f * (float)M_PI;
+            if (a < -(float)M_PI) a += 2.0f * (float)M_PI;
+            float err = a - s_spring_target_rad[1];
+            while (err >  (float)M_PI) err -= 2.0f * (float)M_PI;
+            while (err < -(float)M_PI) err += 2.0f * (float)M_PI;
+            float vel  = motor1.shaft_velocity;
+            float torque = compute_detent_torque(err, vel, 1, NULL, NULL);
+            motor1.controller = MotionControlType::torque;
+            motor1.torque_controller = TorqueControlType::voltage;
+            motor1.target = torque;
         } else if (motor_control_get_mode(1) == MOTOR_MODE_FREE_SPIN) {
             motor1.target = 0.0f;
         } else if (motor_control_get_mode(1) == MOTOR_MODE_DETENT) {
-            /* Cascade override: angle control for M1 */
             if (motor_control_override_is_active(1)) {
                 float target_deg = motor_control_get_override_angle(1);
-                float target_rad = target_deg * (float)M_PI / 180.0f + s_angle_offset[1];
-                motor1.controller = MotionControlType::angle;
-                motor1.P_angle.P = 20.0f;
-                motor1.target = target_rad;
+                s_spring_target_rad[1]    = target_deg * (float)M_PI / 180.0f;
+                s_spring_target_active[1] = true;
+                motor1.target = 0.0f;
             } else {
                 /* ── Same detent haptics as motor 0 ──────────── */
                 float raw_angle = motor1.shaft_angle;
@@ -428,10 +439,10 @@ static void motor1_disc_task(void *arg)
             motor1.target = torque;
             }
         } else if (motor_control_get_mode(1) == MOTOR_MODE_SPRING_RETURN) {
-            /* ── Angle-control return to calibrated zero ── */
-            motor1.controller = MotionControlType::angle;
-            motor1.P_angle.P = 20.0f;
-            motor1.target = s_angle_offset[1];  /* FOC shaft angle at calibrated zero */
+            /* Spring return to calibrated zero (same detent algorithm) */
+            s_spring_target_rad[1]    = 0.0f;
+            s_spring_target_active[1] = true;
+            motor1.target = 0.0f;
         } else {
             /* END_STOP fallback: velocity damping */
             float vel = motor1.shaft_velocity;

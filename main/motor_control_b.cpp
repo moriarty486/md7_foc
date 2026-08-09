@@ -29,6 +29,10 @@ extern float s_angle_offset[2];
 extern bool  s_m0_auto_positioning;
 extern float s_m0_auto_target_rad;
 
+/* ── Spring-based position hold for both motors ── */
+float s_spring_target_rad[2]    = { 0.0f, 0.0f };
+bool  s_spring_target_active[2] = { false, false };
+
 /* ── Per-motor mode state ────────────────────────── */
 static motor_mode_t s_mode[2] = {
     MOTOR_MODE_DETENT,     /* motor 0: default detent knob */
@@ -50,11 +54,10 @@ void motor_control_set_mode(uint8_t motor_idx, motor_mode_t mode)
         return;
     }
 
-    /* Mode change on M0 ends auto-positioning */
+    /* Mode change clears spring-target hold on that motor */
+    s_spring_target_active[motor_idx] = false;
     if (motor_idx == 0) {
-        extern bool s_m0_auto_positioning;
         extern bool s_m0_octave_frozen;
-        s_m0_auto_positioning = false;
         s_m0_octave_frozen = false;
     }
 
@@ -260,8 +263,9 @@ void motor_control_snap_to_zero(uint8_t mask)
         if (diff >  (float)M_PI) diff -= 2.0f * (float)M_PI;
         if (diff < -(float)M_PI) diff += 2.0f * (float)M_PI;
 
-        motors[i]->controller = MotionControlType::angle;
-        motors[i]->target = raw + diff;
+        /* Spring-target hold toward nearest detent at calibrated zero */
+        s_spring_target_rad[i]    = nearest;  /* calibrated centre */
+        s_spring_target_active[i] = true;
     }
 
     vTaskDelay(pdMS_TO_TICKS(800));
@@ -384,8 +388,8 @@ void motor_control_set_target_angle(uint8_t motor_idx, uint16_t centidegrees)
     /* Store calibrated target for detent-spring hold (no angle PID) */
     m->controller = MotionControlType::torque;
     m->torque_controller = TorqueControlType::voltage;
-    s_m0_auto_target_rad  = target_rad;
-    s_m0_auto_positioning = true;
+    s_spring_target_rad[motor_idx]    = target_rad;
+    s_spring_target_active[motor_idx] = true;
 
     ESP_LOGD(TAG, "Motor %u → %.2f° (centideg=%u)", motor_idx,
              (double)target_deg, centidegrees);
@@ -398,13 +402,13 @@ void motor_control_move_delta(uint8_t motor_idx, float delta_deg)
 {
     if (motor_idx > 1) return;
 
-    BLDCMotor *m = (motor_idx == 0) ? &motor0 : &motor1;
     float delta_rad = delta_deg * (float)M_PI / 180.0f;
 
-    /* Always move from current shaft position in the specified direction.
-     * No shortest-path shortcut — the caller guarantees the direction. */
-    m->target = m->shaft_angle + delta_rad;
-    m->controller = MotionControlType::angle;
+    /* Accumulate delta onto existing spring target */
+    float cur = s_spring_target_active[motor_idx]
+                ? s_spring_target_rad[motor_idx] : 0.0f;
+    s_spring_target_rad[motor_idx]    = cur + delta_rad;
+    s_spring_target_active[motor_idx] = true;
 }
 
 /* ─────────────────────────────────────────────────
@@ -413,10 +417,6 @@ void motor_control_move_delta(uint8_t motor_idx, float delta_deg)
 void motor_control_release_to_detent(uint8_t motor_idx)
 {
     if (motor_idx > 1) return;
-
-    /* Clear spring-target hold (replaces angle-control check) */
-    if (s_m0_auto_positioning) {
-        s_m0_auto_positioning = false;
-        ESP_LOGI(TAG, "Motor %u released → detent mode", motor_idx);
-    }
+    s_spring_target_active[motor_idx] = false;
+    ESP_LOGI(TAG, "Motor %u released → detent mode", motor_idx);
 }
