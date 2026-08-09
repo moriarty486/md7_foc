@@ -105,7 +105,7 @@ bool     s_m0_octave_frozen    = false;  /* extern in uart_comm_b.cpp */
 int64_t  s_m0_override_ts      = 0;      /* timestamp of last manual override */
 bool     s_m0_new_target       = false;  /* set by SET_ANGLE, cleared by error detector */
 static int64_t  s_m0_settle_until_us = 0;      /* suppress error detection until this time */
-static float    s_m0_auto_target_rad  = 0.0f;
+float    s_m0_auto_target_rad  = 0.0f;  /* made extern for motor_control_b */
 static int      s_m0_position_err_ms  = 0;
 static float    s_m0_prev_err_deg     = 0.0f;  /* for decreasing-error detection */
 #define M0_AUTO_ERR_THRESHOLD_DEG  8.0f
@@ -187,13 +187,19 @@ static void motor0_knob_task(void *arg)
             new_oct = current_octave;  /* stay in current region */
         }
 
-        /* Torque computation — skip if motor is in angle-control mode
-         * (e.g. during calibration or auto-positioning move).
-         * The angle-control routine sets target directly. */
+        /* Torque computation — detent hold or spring-target tracking */
         float torque;
-        if (motor0.controller == MotionControlType::angle) {
-            /* Let external control handle the target — no override */
-            s_m0_auto_target_rad = motor0.target - s_angle_offset[0];
+        if (s_m0_auto_positioning) {
+            /* Hold at target using the SAME detent spring algorithm
+             * as manual octave switching — detents=1, single spring
+             * toward s_m0_auto_target_rad, zero notch boundaries. */
+            float err = a - s_m0_auto_target_rad;
+            while (err >  (float)M_PI) err -= 2.0f * (float)M_PI;
+            while (err < -(float)M_PI) err += 2.0f * (float)M_PI;
+            torque = compute_detent_torque(err, velocity, 1, NULL, NULL);
+            motor0.controller = MotionControlType::torque;
+            motor0.torque_controller = TorqueControlType::voltage;
+            motor0.target = torque;
             motor0.move();
         } else if (motor_control_get_mode(0) == MOTOR_MODE_FREE_SPIN) {
             torque = 0.0f;

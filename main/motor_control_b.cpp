@@ -25,6 +25,10 @@ extern MT6701SSI  sensor1;
 /* ── Extern reference to main.cpp zero-point calibration ── */
 extern float s_angle_offset[2];
 
+/* ── SET_ANGLE target state (replaces angle-control PID) ── */
+extern bool  s_m0_auto_positioning;
+extern float s_m0_auto_target_rad;
+
 /* ── Per-motor mode state ────────────────────────── */
 static motor_mode_t s_mode[2] = {
     MOTOR_MODE_DETENT,     /* motor 0: default detent knob */
@@ -377,9 +381,11 @@ void motor_control_set_target_angle(uint8_t motor_idx, uint16_t centidegrees)
 
     m->target = m->shaft_angle + diff;   /* preserves turn count, shortest path */
 
-    /* Switch to angle-control — non-blocking, PID converges via haptic loop.
-     * The haptic loop calls move() every 1ms, so the PID tracks immediately. */
-    m->controller = MotionControlType::angle;
+    /* Store calibrated target for detent-spring hold (no angle PID) */
+    m->controller = MotionControlType::torque;
+    m->torque_controller = TorqueControlType::voltage;
+    s_m0_auto_target_rad  = target_rad;
+    s_m0_auto_positioning = true;
 
     ESP_LOGD(TAG, "Motor %u → %.2f° (centideg=%u)", motor_idx,
              (double)target_deg, centidegrees);
@@ -408,13 +414,9 @@ void motor_control_release_to_detent(uint8_t motor_idx)
 {
     if (motor_idx > 1) return;
 
-    BLDCMotor *m = (motor_idx == 0) ? &motor0 : &motor1;
-
-    /* Only switch if currently in angle-control (don't disrupt other modes) */
-    if (m->controller == MotionControlType::angle) {
-        m->controller = MotionControlType::torque;
-        m->torque_controller = TorqueControlType::voltage;
-        m->target = 0.0f;
+    /* Clear spring-target hold (replaces angle-control check) */
+    if (s_m0_auto_positioning) {
+        s_m0_auto_positioning = false;
         ESP_LOGI(TAG, "Motor %u released → detent mode", motor_idx);
     }
 }
