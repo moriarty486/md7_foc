@@ -391,6 +391,14 @@ void motor_control_set_target_angle(uint8_t motor_idx, uint16_t centidegrees)
     s_spring_target_rad[motor_idx]    = target_rad;
     s_spring_target_active[motor_idx] = true;
 
+    /* Keep the error detector's reference in sync with the real target.
+     * Without this, s_m0_auto_target_rad stays 0 and the detector sees a
+     * large steady "error" at any non-zero note angle → false manual
+     * override ~300ms later → Board A's M0 cycling stops. */
+    if (motor_idx == 0) {
+        s_m0_auto_target_rad = target_rad;
+    }
+
     ESP_LOGD(TAG, "Motor %u → %.2f° (centideg=%u)", motor_idx,
              (double)target_deg, centidegrees);
 }

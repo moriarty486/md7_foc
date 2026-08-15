@@ -163,6 +163,11 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
         case CMD_SET_MOTOR_MODE: {
             uint8_t motor = data[0];
             motor_mode_t mode = (motor_mode_t)data[1];
+            if (motor == 0) {
+                /* Board A is taking explicit control — clear the manual-
+                 * override cooldown so the next SET_ANGLE is accepted. */
+                s_m0_override_ts = 0;
+            }
             ESP_LOGI(TAG, "SET_MODE motor=%u mode=%u", motor, (unsigned)mode);
             motor_control_set_mode(motor, mode);
             break;
