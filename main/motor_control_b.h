@@ -76,6 +76,16 @@ void motor_control_move_delta(uint8_t motor_idx, float delta_deg);
  *  Restores the physical detent spring haptics so the user can turn the knob. */
 void motor_control_release_to_detent(uint8_t motor_idx);
 
+/** Advance the motor exactly one detent forward (beat-pulse drive).
+ *  Uses the detent spring-hold toward the next detent centre — deterministic
+ *  one-step movement (the old open-loop nudge overshot 2-3 notches) that a
+ *  finger can still overcome. */
+void motor_control_beat_advance(uint8_t motor_idx);
+
+/** Call from the main loop: releases a beat spring-hold after the disc has
+ *  had time to settle (~300ms), restoring normal detent feel in PAUSE/EDIT. */
+void motor_control_beat_hold_poll(void);
+
 /** Get the current motor mode for a motor. */
 motor_mode_t motor_control_get_mode(uint8_t motor_idx);
 

@@ -428,3 +428,57 @@ void motor_control_release_to_detent(uint8_t motor_idx)
     s_spring_target_active[motor_idx] = false;
     ESP_LOGI(TAG, "Motor %u released → detent mode", motor_idx);
 }
+
+/* ─────────────────────────────────────────────────
+ *  Beat advance (deterministic one-detent step for looper beat sync)
+ * ───────────────────────────────────────────────── */
+static int64_t s_beat_hold_release_at[2] = {0, 0};
+
+void motor_control_beat_advance(uint8_t motor_idx)
+{
+    if (motor_idx > 1 || s_detents[motor_idx] < 1) return;
+
+    BLDCMotor *m = (motor_idx == 0) ? &motor0 : &motor1;
+    float step   = (2.0f * (float)M_PI) / (float)s_detents[motor_idx];
+    float offset = s_angle_offset[motor_idx];
+
+    /* Current calibrated angle, normalised to [0, 2π) */
+    float cal = fmodf(m->shaft_angle - offset, 2.0f * (float)M_PI);
+    if (cal < 0.0f) cal += 2.0f * (float)M_PI;
+
+    /* First detent centre strictly ahead (CW).  The detent spring then
+     * pulls the disc exactly one notch — no multi-notch overshoot like
+     * the old open-loop torque nudge. */
+    float next = (floorf(cal / step) + 1.0f) * step;
+    if (next >= 2.0f * (float)M_PI - 0.25f * step) next -= 2.0f * (float)M_PI;
+    if (next < 0.0f) next += 2.0f * (float)M_PI;
+
+    uint16_t centideg = (uint16_t)(next * 18000.0f / (float)M_PI);
+    motor_control_set_target_angle(motor_idx, centideg);
+
+    /* Kick to break stiction: the spring alone can stall on the heavier
+     * DJ disc.  25% for 15ms is just enough to cross the midpoint — the
+     * spring-hold (already armed) catches the disc at the next centre.
+     * (45%×25ms overshot: disc bounded across the notch boundary and
+     *  oscillated, firing duplicate/backward steps.) */
+    s_haptic_pulse_voltage[motor_idx] = 0.25f * 4.5f;
+    s_haptic_pulse_until[motor_idx]   = esp_timer_get_time() + 15000;
+
+    /* Timed release: once the disc settles, restore normal detent feel
+     * (needed for PAUSE/EDIT scrubbing).  During PLAY beats re-arm the
+     * hold every beat (<=250ms < 300ms window), so it never releases. */
+    s_beat_hold_release_at[motor_idx] = esp_timer_get_time() + 300000;
+}
+
+void motor_control_beat_hold_poll(void)
+{
+    int64_t now = esp_timer_get_time();
+    for (int i = 0; i < 2; i++) {
+        if (s_beat_hold_release_at[i] != 0 && now >= s_beat_hold_release_at[i]) {
+            s_beat_hold_release_at[i] = 0;
+            if (!motor_control_override_is_active(i)) {
+                motor_control_release_to_detent(i);
+            }
+        }
+    }
+}

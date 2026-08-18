@@ -217,17 +217,15 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
             break;
         }
         case CMD_BEAT_PULSE: {
-            /* Nudge-based PLAY: gentle CCW torque pulse pushes M1 to next notch.
-             * Detent spring catches it.  User's finger easily overcomes the nudge
-             * → M1 stops → Board A detects no movement → silence.
-             * data[0] = step (0-15), data[1] = velocity (0-127, unused) */
+            /* Beat advance: deterministic one-detent step via detent
+             * spring-hold.  The motor ALWAYS tries to advance — even
+             * while the user grabs the disc.  The encoder notch is the
+             * only step authority (Board A follows it). */
             if (motor_cascade_is_active()) {
-                /* CCW nudge at 35% strength — overcomes detent spring,
-                 * but weak enough for a finger to stop. */
-                motor_control_cascade_nudge(1, 1, 35);
+                motor_control_beat_advance(1);
                 s_last_beat_us = esp_timer_get_time();
 
-                ESP_LOGI(TAG, "[SYNC] BEAT nudge CW");
+                ESP_LOGI(TAG, "[SYNC] BEAT advance M1");
             }
             break;
         }
@@ -240,6 +238,9 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
                 motor_control_set_detents(1, 16);
                 motor_control_set_mode(0, MOTOR_MODE_DETENT);
                 motor_control_set_mode(1, MOTOR_MODE_DETENT);
+            } else {
+                /* Leave no beat spring-hold behind when looper exits */
+                motor_control_release_to_detent(1);
             }
             ESP_LOGI(TAG, "Looper cascade %s", enable ? "ENABLED" : "DISABLED");
             /* Send ACK: [CMD, enable, ok=1] */

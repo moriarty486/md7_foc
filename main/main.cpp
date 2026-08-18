@@ -400,6 +400,9 @@ static void motor1_disc_task(void *arg)
     for (;;) {
         motor1.loopFOC();
 
+        /* Release any beat spring-hold after it has settled (PAUSE/EDIT) */
+        motor_control_beat_hold_poll();
+
         /* Respect FREE_SPIN mode — zero torque, no damping */
         if (s_spring_target_active[1]) {
             /* Spring hold toward target (replaces angle PID) */
@@ -411,6 +414,7 @@ static void motor1_disc_task(void *arg)
             float err = a - s_spring_target_rad[1];
             while (err >  (float)M_PI) err -= 2.0f * (float)M_PI;
             while (err < -(float)M_PI) err += 2.0f * (float)M_PI;
+
             float vel  = motor1.shaft_velocity;
             float torque = compute_detent_torque(err, vel, 1, NULL, NULL);
             motor1.controller = MotionControlType::torque;
