@@ -446,10 +446,13 @@ void motor_control_beat_advance(uint8_t motor_idx)
     float cal = fmodf(m->shaft_angle - offset, 2.0f * (float)M_PI);
     if (cal < 0.0f) cal += 2.0f * (float)M_PI;
 
-    /* First detent centre strictly ahead (CW).  The detent spring then
-     * pulls the disc exactly one notch — no multi-notch overshoot like
-     * the old open-loop torque nudge. */
-    float next = (floorf(cal / step) + 1.0f) * step;
+    /* One notch ahead of the NEAREST centre.  (roundf, not floorf:
+     * friction stops the disc a hair BEHIND the centre, and floorf
+     * would then pick the centre it's already at — zero spring error,
+     * zero movement.)  With roundf the target is always a full notch
+     * ahead, so the spring-hold always pulls. */
+    float k    = roundf(cal / step);
+    float next = (k + 1.0f) * step;
     if (next >= 2.0f * (float)M_PI - 0.25f * step) next -= 2.0f * (float)M_PI;
     if (next < 0.0f) next += 2.0f * (float)M_PI;
 
