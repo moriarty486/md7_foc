@@ -30,7 +30,7 @@ void motor_control_cascade_nudge(uint8_t motor_idx, int8_t direction, uint8_t st
 float motor_control_get_haptic_voltage(uint8_t motor_idx);
 
 /** Set detent count for haptic notch spacing. */
-void motor_control_set_detents(uint8_t motor_idx, uint8_t detents);
+void motor_control_set_detents(uint8_t motor_idx, uint16_t detents);
 
 /** Temporarily override motor target angle (bypasses detent).
  *  Motor switches to angle control for duration_ms, then reverts.
@@ -90,7 +90,7 @@ void motor_control_beat_hold_poll(void);
 motor_mode_t motor_control_get_mode(uint8_t motor_idx);
 
 /** Access current detent count for haptic loop. */
-extern uint8_t s_detents[2];
+extern uint16_t s_detents[2];
 
 /** Zero-point calibration offset per motor (rad, from main.cpp). */
 extern float s_angle_offset[2];

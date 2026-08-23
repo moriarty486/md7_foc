@@ -38,7 +38,7 @@ static motor_mode_t s_mode[2] = {
     MOTOR_MODE_DETENT,     /* motor 0: default detent knob */
     MOTOR_MODE_FREE_SPIN   /* motor 1: default free-spin disc */
 };
-uint8_t      s_detents[2] = { 5, 5 };  /* default detent count (extern for haptic loop) */
+uint16_t     s_detents[2] = { 5, 5 };  /* default detent count (extern for haptic loop) */
 
 /* ─────────────────────────────────────────────────
  *  Motor mode switching
@@ -154,11 +154,14 @@ void motor_control_cascade_nudge(uint8_t motor_idx, int8_t direction, uint8_t st
 /* ─────────────────────────────────────────────────
  *  Detent configuration
  * ───────────────────────────────────────────────── */
-void motor_control_set_detents(uint8_t motor_idx, uint8_t detents)
+void motor_control_set_detents(uint8_t motor_idx, uint16_t detents)
 {
-    if (motor_idx > 1 || detents < 1 || detents > 128) return;
+    if (motor_idx > 1 || detents < 1 || detents > 360) return;
     s_detents[motor_idx] = detents;
-    ESP_LOGI(TAG, "Motor %u detents: %u", motor_idx, detents);
+
+    ESP_LOGI(TAG, "Motor %u detents: %u", motor_idx, (unsigned)detents);
+    ESP_LOGI("SFXDBG", "set_detents motor=%u det=%u LPF_Tf=%.4f",
+             motor_idx, (unsigned)detents, (double)motor0.LPF_velocity.Tf);
 }
 
 /* ─────────────────────────────────────────────────
@@ -426,7 +429,7 @@ void motor_control_release_to_detent(uint8_t motor_idx)
 {
     if (motor_idx > 1) return;
     s_spring_target_active[motor_idx] = false;
-    ESP_LOGI(TAG, "Motor %u released → detent mode", motor_idx);
+    ESP_LOGI(TAG, "Motor %u released → detent mode ??", motor_idx);
 }
 
 /* ─────────────────────────────────────────────────

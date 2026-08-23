@@ -25,7 +25,7 @@
 #define CMD_READ_MOTOR_ANGLE   0x11  /* + motor(1) → angle_hi + angle_lo */
 #define CMD_SET_MOTOR_MODE     0x12  /* + motor(1) + mode(1) */
 #define CMD_SET_MOTOR_TORQUE   0x13  /* + motor(1) + torque(1) */
-#define CMD_SET_MOTOR_DETENTS  0x14  /* + motor(1) + detents(1) */
+#define CMD_SET_MOTOR_DETENTS  0x14  /* + motor(1) + detents(2, big-endian) */
 #define CMD_READ_BOTH_ANGLES   0x15  /* → m0_hi + m0_lo + m1_hi + m1_lo */
 #define CMD_OCTAVE_SHIFT       0x16  /* Board B→A: + octave(1) [signed int8] */
 #define CMD_MOTOR_STATUS       0x17  /* Board B→A periodic: [m0_hi, m0_lo, m1_hi, m1_lo, octave, m0_notch, m1_notch] */

@@ -86,7 +86,7 @@ static const cmd_info_t s_cmd_table[] = {
     {CMD_READ_MOTOR_ANGLE,  2},   /* CMD + motor */
     {CMD_SET_MOTOR_MODE,    3},   /* CMD + motor + mode */
     {CMD_SET_MOTOR_TORQUE,  3},   /* CMD + motor + torque */
-    {CMD_SET_MOTOR_DETENTS, 3},   /* CMD + motor + detents */
+    {CMD_SET_MOTOR_DETENTS, 4},   /* CMD + motor + detents_hi + detents_lo */
     {CMD_READ_BOTH_ANGLES,  1},   /* CMD only */
     {CMD_OCTAVE_SHIFT,      2},   /* CMD + octave (signed int8) */
     {CMD_CALIBRATE_ZERO,    1},   /* CMD only */
@@ -181,7 +181,7 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
         }
         case CMD_SET_MOTOR_DETENTS: {
             uint8_t motor = data[0];
-            uint8_t detents = data[1];
+            uint16_t detents = (uint16_t)(((uint16_t)data[1] << 8) | data[2]);
             motor_control_set_detents(motor, detents);
             break;
         }
