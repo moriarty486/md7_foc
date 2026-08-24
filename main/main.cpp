@@ -4,7 +4,7 @@
  * Motor 0 — Detent knob (voltage torque mode, LOCKED).
  *           Twist to any position and it stays there;
  *           notches click at each octave step (~72°).
- * Motor 1 — DJ mixer‑style disc (velocity mode).
+ * Motor 1 — DJ mixer-style disc (detent/position modes).
  *
  * SSI sensor topology (separate SPI hosts for isolation):
  *   - SPI2_HOST: M0  MT6701  (CLK=IO18, DO=IO19, CSN=IO21)
@@ -31,6 +31,7 @@
 #include "core/pin_config_b.h"
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 static const char *TAG = "FOC";
 
@@ -43,21 +44,16 @@ static const char *TAG = "FOC";
  *  Velocity LPF (below) filters encoder noise that would otherwise
  *  feed through the damping term and cause jitter.
  * ───────────────────────────────────────────────────────────────── */
-#define KNOB_SPRING_STRENGTH    1.8f             /* V — strong pull overcomes stiction */
-#define KNOB_NOTCH_STRENGTH     0.18f            /* V — detent click at boundaries   */
-#define KNOB_DAMPING            0.05f            /* V/(rad/s) — reduced for new motor batch */
-#define KNOB_STEP_RAD           ((2.0f * (float)M_PI) / 5.0f)  /* 72° per octave, 5 equal regions */
-#define KNOB_RESEND_MS          200              /* periodic re-send interval         */
-#define KNOB_NOTCH_WIDTH        0.15f            /* rad — width of each boundary notch */
+#define DETENT_PEAK_V           1.10f  /* spring force at a detent boundary */
+#define DETENT_GAIN_MAX         72.0f  /* avoids excessive gain at fine spacing */
+#define DETENT_OUTPUT_MAX_V     1.50f  /* leaves voltage headroom for haptic pulses */
+#define DETENT_SADDLE_START     0.50f  /* taper over outer half of each cell */
+#define KNOB_DAMPING            0.05f  /* V/(rad/s) */
 
 /* ── Knob state ────────────────────────────────────────────────── */
 static int8_t   s_last_octave   = 0;
 float   s_angle_offset[2] = {0.0f, 0.0f};  /* zero‑point calibration */
 static float s_sensor_offset[2] = {0.0f, 0.0f};
-
-/* ── Spring target hold (from motor_control_b.cpp) ── */
-extern float s_spring_target_rad[2];
-extern bool  s_spring_target_active[2];
 
 /* ── Shared haptic torque ──────────────────────────────────────
  *  Computes spring + notch torque for a detent knob.
@@ -74,33 +70,83 @@ extern bool  s_spring_target_active[2];
 static float compute_detent_torque(float a, float velocity, int detents,
                                    int *region_raw, float *centre)
 {
+    if (detents < 1) return 0.0f;
+
+    a = fmodf(a, 2.0f * (float)M_PI);
+    if (a >= (float)M_PI) a -= 2.0f * (float)M_PI;
+    if (a < -(float)M_PI) a += 2.0f * (float)M_PI;
+
     float step_rad = (2.0f * (float)M_PI) / (float)detents;
     int raw = (int)roundf(a / step_rad);
     int half = detents / 2;
-    if (raw < -half) raw = -half;
-    if (raw >  half) raw =  half;
+    if ((detents & 1) != 0) {
+        while (raw < -half) raw += detents;
+        while (raw >  half) raw -= detents;
+    } else {
+        while (raw < -half) raw += detents;
+        while (raw >= half) raw -= detents;
+    }
 
-    float region_center = (float)raw * step_rad;
+    float nominal_center = (float)raw * step_rad;
+    float error = a - nominal_center;
+    while (error >  (float)M_PI) error -= 2.0f * (float)M_PI;
+    while (error < -(float)M_PI) error += 2.0f * (float)M_PI;
+    float region_center = a - error;
     if (region_raw) *region_raw = raw;
     if (centre)     *centre      = region_center;
 
-    /* Linear spring toward region centre */
-    float error         = a - region_center;
-    float spring_torque = -KNOB_SPRING_STRENGTH * error;
-    float damp          = KNOB_DAMPING * velocity;
+    float gain = DETENT_PEAK_V / (0.5f * step_rad);
+    if (gain > DETENT_GAIN_MAX) gain = DETENT_GAIN_MAX;
+    float spring_torque = -gain * error;
 
-    /* Detent notches at region boundaries */
-    float notch_torque = 0.0f;
-    for (int i = 0; i < detents; i++) {
-        float boundary = ((float)i + 0.5f) * step_rad;
-        float dist     = a - boundary;
-        if (fabsf(dist) < KNOB_NOTCH_WIDTH) {
-            notch_torque += KNOB_NOTCH_STRENGTH
-                            * sinf(dist * (float)M_PI / KNOB_NOTCH_WIDTH);
-        }
+    /* A raw nearest-centre spring flips sign at the midpoint. Taper its
+     * positional force to zero before that midpoint, so crossing into the
+     * adjacent well is continuous and cannot kick a fine-detent control. */
+    float half_step = 0.5f * step_rad;
+    float saddle_start = DETENT_SADDLE_START * half_step;
+    float abs_error = fabsf(error);
+    if (abs_error > saddle_start) {
+        float phase = (abs_error - saddle_start) /
+                      (half_step - saddle_start);
+        if (phase > 1.0f) phase = 1.0f;
+        float taper = 0.5f * (1.0f + cosf((float)M_PI * phase));
+        spring_torque *= taper;
     }
 
-    return spring_torque + notch_torque - damp;
+    float torque = spring_torque - KNOB_DAMPING * velocity;
+    if (torque >  DETENT_OUTPUT_MAX_V) torque =  DETENT_OUTPUT_MAX_V;
+    if (torque < -DETENT_OUTPUT_MAX_V) torque = -DETENT_OUTPUT_MAX_V;
+    return torque;
+}
+
+static int stable_notch_index(float angle_deg, int detents,
+                              int *previous, int *previous_detents)
+{
+    if (detents < 1) return 0;
+    float step = 360.0f / (float)detents;
+    if (*previous < 0 || *previous_detents != detents) {
+        *previous = (int)roundf(angle_deg / step) % detents;
+        if (*previous < 0) *previous += detents;
+        *previous_detents = detents;
+        return *previous;
+    }
+
+    float margin = step * 0.08f;
+    if (margin > 2.0f) margin = 2.0f;
+    for (;;) {
+        float centre = (float)(*previous) * step;
+        float diff = angle_deg - centre;
+        while (diff > 180.0f) diff -= 360.0f;
+        while (diff < -180.0f) diff += 360.0f;
+
+        if (diff > 0.5f * step + margin) {
+            *previous = (*previous + 1) % detents;
+        } else if (diff < -0.5f * step - margin) {
+            *previous = (*previous - 1 + detents) % detents;
+        } else {
+            return *previous;
+        }
+    }
 }
 
 /* ── Auto-positioning state (M0 note-tracking from Board A) ── */
@@ -153,16 +199,37 @@ static BLDCDriver3PWM driver1(26, 27, 14);     /* phA, phB, phC — MCPWM group 
  * ───────────────────────────────────────────────────────────────── */
 static void motor0_knob_task(void *arg)
 {
-    (void)arg;
+    SemaphoreHandle_t start_gate = (SemaphoreHandle_t)arg;
+    xSemaphoreTake(start_gate, portMAX_DELAY);
 
     TickType_t last_wake = xTaskGetTickCount();
     const TickType_t period = pdMS_TO_TICKS(1);   /* 1 kHz loop */
 
     int8_t current_octave = 0;
+    bool sensor_faulted = false;
+    bool motor_disabled = false;
 
     for (;;) {
         /* ── FOC current sensing ───────────────────────── */
         motor0.loopFOC();
+        if (!sensor0.isHealthy()) {
+            if (!sensor_faulted) {
+                sensor_faulted = true;
+                ESP_LOGE(TAG, "M0 encoder unhealthy; disabling motor control");
+                motor_control_latch_fault();
+                uart_comm_b_set_ready(false);
+            }
+        }
+        if (motor_control_system_faulted()) {
+            if (!motor_disabled) {
+                motor_disabled = true;
+                motor0.disable();
+            }
+            uart_comm_b_set_ready(false);
+            vTaskDelayUntil(&last_wake, period);
+            continue;
+        }
+        motor_control_process_commands(0);
 
         /* ── Read mechanical angle & velocity ──────────── */
         float raw_angle = motor0.shaft_angle;           /* rad */
@@ -175,67 +242,48 @@ static void motor0_knob_task(void *arg)
         if (a < -(float)M_PI) a += 2.0f * (float)M_PI;
 
         /* ── Compute detent torque + region info ────── */
-        int raw;//hello
+        int raw;
         float region_center;
+        uint16_t m0_detents = motor_control_get_detents(0);
         float detent_torque = compute_detent_torque(a, velocity,
-                                    (int)s_detents[0], &raw, &region_center);
-        float step_rad = (2.0f * (float)M_PI) / (float)s_detents[0];
+                        (int)m0_detents,
+                                    &raw, &region_center);
+        float step_rad = (2.0f * (float)M_PI) /
+                 (float)m0_detents;
 
         /* Hysteresis: within 3° of boundary → keep previous octave */
         float dist_from_center = a - region_center;
         bool near_boundary = (fabsf(dist_from_center) > (step_rad * 0.5f - 0.052f));
-        int8_t new_oct;
-        if (!near_boundary) {
+        int8_t new_oct = current_octave;
+        if (m0_detents <= 24 && !near_boundary) {
             new_oct = (int8_t)raw;      /* CCW → +octave */
-        } else {
-            new_oct = current_octave;  /* stay in current region */
         }
 
-        /* Torque computation — detent hold or spring-target tracking */
-        float torque;
-        if (s_spring_target_active[0]) {
-            /* Hold at target using detent spring (same as octave switch) */
-            float err = a - s_spring_target_rad[0];
-            while (err >  (float)M_PI) err -= 2.0f * (float)M_PI;
-            while (err < -(float)M_PI) err += 2.0f * (float)M_PI;
-            torque = compute_detent_torque(err, velocity, 1, NULL, NULL);
-            motor0.controller = MotionControlType::torque;
-            motor0.torque_controller = TorqueControlType::voltage;
-            motor0.target = torque;
-            motor0.move();
-        } else if (motor_control_get_mode(0) == MOTOR_MODE_FREE_SPIN) {
-            torque = 0.0f;
-            motor0.target = torque;
-            motor0.move();
-        } else {
-            /* Cascade override: angle control for M0 (wide detents) */
-            if (motor_control_override_is_active(0)) {
-                float target_deg = motor_control_get_override_angle(0);
-                s_spring_target_rad[0]    = target_deg * (float)M_PI / 180.0f;
-                s_spring_target_active[0] = true;
-                motor0.target = 0.0f;
-                motor0.move();
-            } else {
+        bool position_ran = motor_control_run_position(0);
+        if (!position_ran) {
+            float torque = 0.0f;
+            float commanded_torque = 0.0f;
+            if (motor_control_is_estopped(0) ||
+                motor_control_get_mode(0) == MOTOR_MODE_FREE_SPIN) {
+                torque = 0.0f;
+            } else if (motor_control_get_commanded_torque(0,
+                                                          &commanded_torque)) {
+                torque = commanded_torque;
+            } else if (motor_control_get_mode(0) == MOTOR_MODE_DETENT) {
                 torque = detent_torque;
-                motor0.target = torque;
-                motor0.move();
             }
-        }
-
-        /* ── Apply any active haptic / cascade nudge to M0 ── */
-        extern float motor_control_get_haptic_voltage(uint8_t motor_idx);
-        float haptic_m0 = motor_control_get_haptic_voltage(0);
-        if (haptic_m0 != 0.0f) {
-            motor0.target += haptic_m0;
+            torque += motor_control_get_haptic_voltage(0);
+            motor0.target = torque;
             motor0.move();
         }
+        motor_control_publish_angle(0, motor0.shaft_angle);
 
         /* ── Auto-positioning error detection ────────────
          *  Distinguishes PID transit (error decreasing) from user grab
          *  (error increasing or sustained).  Only accumulates when the
          *  knob is being pulled AWAY from the target, not during normal
          *  motor transit toward it. */
-        if (s_spring_target_active[0]) {
+        if (motor_control_position_allows_manual_override(0)) {
             /* New target from Board A → reset error history so the first
              * comparison doesn't see a spurious "increase" from the old note. */
             if (s_m0_new_target) {
@@ -270,7 +318,7 @@ static void motor0_knob_task(void *arg)
                         /* User grabbed knob — cancel auto-positioning, restore detents */
                         s_m0_override_ts = esp_timer_get_time();
                         s_m0_position_err_ms = 0;
-                        motor_control_set_mode(0, MOTOR_MODE_DETENT);
+                        motor_control_manual_override_to_detent(0);
                         /* Notify Board A */
                         uint8_t data[1] = { 0 };  /* motor 0 */
                         uart_comm_b_send_command(CMD_MANUAL_OVERRIDE, data, 1);
@@ -295,8 +343,9 @@ static void motor0_knob_task(void *arg)
          *  so octave detection would report garbage values. */
         uint32_t now_ms = esp_timer_get_time() / 1000;
 
-        if (!s_spring_target_active[0] && !s_m0_octave_frozen
+        if (!motor_control_position_is_active(0) && !s_m0_octave_frozen
             && motor_control_get_mode(0) == MOTOR_MODE_DETENT
+            && m0_detents <= 24
             && !motor_cascade_is_active()
             && new_oct != current_octave) {
             static int8_t  s_debounce_oct = -99;
@@ -323,24 +372,22 @@ static void motor0_knob_task(void *arg)
         if ((now_ms - s_last_status_ms) >= 5) {
             s_last_status_ms = now_ms;
 
-            int m0_det = (int)s_detents[0];
-            int m1_det = (int)s_detents[1];
-            float m0_step = 360.0f / (float)m0_det;
-            float m1_step = 360.0f / (float)m1_det;
+            int m0_det = (int)motor_control_get_detents(0);
+            int m1_det = (int)motor_control_get_detents(1);
 
             /* ── FOC-space: angles + cascade (phase-dependent, matches SET_ANGLE) ── */
             float m0_foc_deg = a * 180.0f / (float)M_PI;
             if (m0_foc_deg < 0.0f) m0_foc_deg += 360.0f;
-            float m1_foc_raw = (motor1.shaft_angle - s_angle_offset[1]) * 180.0f / (float)M_PI;
-            float m1_foc_deg = fmodf(m1_foc_raw, 360.0f);
-            if (m1_foc_deg < 0.0f) m1_foc_deg += 360.0f;
+            float m1_foc_deg = motor_control_get_angle_deg(1);
             uint16_t a0 = (uint16_t)(m0_foc_deg * 100.0f);
             uint16_t a1 = (uint16_t)(m1_foc_deg * 100.0f);
 
-            int m0_notch_foc = (int)roundf(m0_foc_deg / m0_step) % m0_det;
-            int m1_notch_foc = (int)roundf(m1_foc_deg / m1_step) % m1_det;
-            if (m0_notch_foc < 0) m0_notch_foc += m0_det;
-            if (m1_notch_foc < 0) m1_notch_foc += m1_det;
+            static int status_notch[2] = { -1, -1 };
+            static int status_detents[2] = { 0, 0 };
+            int m0_notch_foc = stable_notch_index(
+                m0_foc_deg, m0_det, &status_notch[0], &status_detents[0]);
+            int m1_notch_foc = stable_notch_index(
+                m1_foc_deg, m1_det, &status_notch[1], &status_detents[1]);
 
             /* ── M0→M1 cascade (uses FOC-space notches) ── */
             bool cascade_changed;
@@ -354,7 +401,9 @@ static void motor0_knob_task(void *arg)
                 (uint8_t)current_octave,
                 (uint8_t)m0_notch_foc, (uint8_t)m1_notch_foc
             };
-            uart_comm_b_send_command(CMD_MOTOR_STATUS, payload, 7);
+            if (uart_comm_b_status_enabled()) {
+                uart_comm_b_send_command(CMD_MOTOR_STATUS, payload, 7);
+            }
         }
 
         /* ── Periodic magnet field check (every 1 s) ─── */
@@ -362,20 +411,13 @@ static void motor0_knob_task(void *arg)
         if ((now_ms - s_last_mag_check_ms) >= 1000) {
             s_last_mag_check_ms = now_ms;
             uint8_t m0_st = sensor0.getFieldStatus();
-            uint8_t m1_st = sensor1.getFieldStatus();
             bool m0_strong = sensor0.isMagTooStrong();
             bool m0_weak   = sensor0.isMagTooWeak();
-            bool m1_strong = sensor1.isMagTooStrong();
-            bool m1_weak   = sensor1.isMagTooWeak();
 
-            if (m0_strong || m0_weak || m1_strong || m1_weak) {
-                ESP_LOGW(TAG, "MAG: M0 st=0x%02X%s%s  M1 st=0x%02X%s%s",
-                     m0_st,
-                     m0_strong ? " HIGH" : "",
-                     m0_weak   ? " LOW"  : "",
-                     m1_st,
-                     m1_strong ? " HIGH" : "",
-                     m1_weak   ? " LOW"  : "");
+            if (m0_strong || m0_weak) {
+                ESP_LOGW(TAG, "MAG: M0 st=0x%02X%s%s", m0_st,
+                         m0_strong ? " HIGH" : "",
+                         m0_weak ? " LOW" : "");
             }
         }
 
@@ -384,52 +426,54 @@ static void motor0_knob_task(void *arg)
 }
 
 /* ─────────────────────────────────────────────────────────────────
- *  Motor 1 task — DJ mixer‑style disc (velocity control)
- *
- *  Phase 1.2: Applies velocity damping so the disc feels like
- *  a heavy knob, not a free-spinning flywheel.  Detent clicks
- *  are not yet implemented (requires per-mode haptic logic).
+ *  Motor 1 task — detent, free-spin, end-stop and position control
  * ───────────────────────────────────────────────────────────────── */
 static void motor1_disc_task(void *arg)
 {
-    (void)arg;
+    SemaphoreHandle_t start_gate = (SemaphoreHandle_t)arg;
+    xSemaphoreTake(start_gate, portMAX_DELAY);
 
     #define DISC_DAMPING  0.8f   /* V/(rad/s) — moderate flywheel friction */
     #define DISC_DEADBAND 0.6f   /* rad/s — below this, zero torque (silence) */
 
+    bool sensor_faulted = false;
+    bool motor_disabled = false;
+    TickType_t last_wake = xTaskGetTickCount();
+    const TickType_t period = pdMS_TO_TICKS(1);
+    uint32_t last_mag_check_ms = 0;
+
     for (;;) {
         motor1.loopFOC();
+        if (!sensor1.isHealthy()) {
+            if (!sensor_faulted) {
+                sensor_faulted = true;
+                ESP_LOGE(TAG, "M1 encoder unhealthy; disabling motor control");
+                motor_control_latch_fault();
+                uart_comm_b_set_ready(false);
+            }
+        }
+        if (motor_control_system_faulted()) {
+            if (!motor_disabled) {
+                motor_disabled = true;
+                motor1.disable();
+            }
+            uart_comm_b_set_ready(false);
+            vTaskDelayUntil(&last_wake, period);
+            continue;
+        }
+        motor_control_process_commands(1);
 
-        /* Release any beat spring-hold after it has settled (PAUSE/EDIT) */
-        motor_control_beat_hold_poll();
-
-        /* Respect FREE_SPIN mode — zero torque, no damping */
-        if (s_spring_target_active[1]) {
-            /* Spring hold toward target (replaces angle PID) */
-            float raw_angle = motor1.shaft_angle;
-            float angle     = raw_angle - s_angle_offset[1];
-            float a = fmodf(angle, 2.0f * (float)M_PI);
-            if (a >  (float)M_PI) a -= 2.0f * (float)M_PI;
-            if (a < -(float)M_PI) a += 2.0f * (float)M_PI;
-            float err = a - s_spring_target_rad[1];
-            while (err >  (float)M_PI) err -= 2.0f * (float)M_PI;
-            while (err < -(float)M_PI) err += 2.0f * (float)M_PI;
-
-            float vel  = motor1.shaft_velocity;
-            float torque = compute_detent_torque(err, vel, 1, NULL, NULL);
-            motor1.controller = MotionControlType::torque;
-            motor1.torque_controller = TorqueControlType::voltage;
-            motor1.target = torque;
-        } else if (motor_control_get_mode(1) == MOTOR_MODE_FREE_SPIN) {
-            motor1.target = 0.0f;
-        } else if (motor_control_get_mode(1) == MOTOR_MODE_DETENT) {
-            if (motor_control_override_is_active(1)) {
-                float target_deg = motor_control_get_override_angle(1);
-                s_spring_target_rad[1]    = target_deg * (float)M_PI / 180.0f;
-                s_spring_target_active[1] = true;
-                motor1.target = 0.0f;
-            } else {
-                /* ── Same detent haptics as motor 0 ──────────── */
+        bool position_ran = motor_control_run_position(1);
+        if (!position_ran) {
+            float torque = 0.0f;
+            float commanded_torque = 0.0f;
+            motor_mode_t mode = motor_control_get_mode(1);
+            if (motor_control_is_estopped(1) || mode == MOTOR_MODE_FREE_SPIN) {
+                torque = 0.0f;
+            } else if (motor_control_get_commanded_torque(1,
+                                                          &commanded_torque)) {
+                torque = commanded_torque;
+            } else if (mode == MOTOR_MODE_DETENT) {
                 float raw_angle = motor1.shaft_angle;
             float angle     = raw_angle - s_angle_offset[1];
             float velocity  = motor1.shaft_velocity;
@@ -438,36 +482,32 @@ static void motor1_disc_task(void *arg)
             if (a >  (float)M_PI) a -= 2.0f * (float)M_PI;
             if (a < -(float)M_PI) a += 2.0f * (float)M_PI;
 
-            float torque = compute_detent_torque(a, velocity,
-                                                 (int)s_detents[1], NULL, NULL);
+                torque = compute_detent_torque(
+                    a, velocity, (int)motor_control_get_detents(1), NULL, NULL);
+            } else if (mode == MOTOR_MODE_END_STOP) {
+                float velocity = motor1.shaft_velocity;
+                torque = fabsf(velocity) < DISC_DEADBAND
+                    ? 0.0f : -DISC_DAMPING * velocity;
+            }
+            torque += motor_control_get_haptic_voltage(1);
             motor1.target = torque;
-            }
-        } else if (motor_control_get_mode(1) == MOTOR_MODE_SPRING_RETURN) {
-            /* Spring return to calibrated zero (same detent algorithm) */
-            s_spring_target_rad[1]    = 0.0f;
-            s_spring_target_active[1] = true;
-            motor1.target = 0.0f;
-        } else {
-            /* END_STOP fallback: velocity damping */
-            float vel = motor1.shaft_velocity;
-            if (fabsf(vel) < DISC_DEADBAND) {
-                motor1.target = 0.0f;
-            } else {
-                motor1.target = -DISC_DAMPING * vel;
-            }
-        }
-
-        motor1.move();
-
-        /* ── Apply any active haptic pulse (beat sync from Board A) ── */
-        extern float motor_control_get_haptic_voltage(uint8_t motor_idx);
-        float haptic_v = motor_control_get_haptic_voltage(1);
-        if (haptic_v != 0.0f) {
-            motor1.target += haptic_v;
             motor1.move();
         }
+        motor_control_publish_angle(1, motor1.shaft_angle);
 
-        vTaskDelay(pdMS_TO_TICKS(1));
+        uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+        if ((now_ms - last_mag_check_ms) >= 1000) {
+            last_mag_check_ms = now_ms;
+            uint8_t status = sensor1.getFieldStatus();
+            bool strong = sensor1.isMagTooStrong();
+            bool weak = sensor1.isMagTooWeak();
+            if (strong || weak) {
+                ESP_LOGW(TAG, "MAG: M1 st=0x%02X%s%s", status,
+                         strong ? " HIGH" : "", weak ? " LOW" : "");
+            }
+        }
+
+        vTaskDelayUntil(&last_wake, period);
     }
 }
 
@@ -497,7 +537,9 @@ extern "C" void app_main(void)
      *  RX=GPIO16 ← Board A TX (GPIO3)
      *  TX=GPIO4  → Board A RX (GPIO46)
      * ───────────────────────────────────────────────────── */
-    uart_comm_b_init(460800);
+    ESP_ERROR_CHECK(motor_control_init());
+    ESP_ERROR_CHECK(uart_comm_b_init(460800));
+    uart_comm_b_set_ready(false);
     motor_cascade_init();
 
     /* ─────────────────────────────────────────────────────
@@ -508,6 +550,11 @@ extern "C" void app_main(void)
     /* ── Sensor 1 — MT6701QT SSI (SPI3: CLK=IO5,  DO=IO23, CSN=IO22)
      * ───────────────────────────────────────────────────── */
     sensor1.init();
+    if (!sensor0.isReady() || !sensor1.isReady()) {
+        ESP_LOGE(TAG, "Encoder initialization failed (M0=%d M1=%d)",
+                 sensor0.isReady(), sensor1.isReady());
+        return;
+    }
 
     /* ── Startup magnet field check ──────────────────── */
     {
@@ -524,14 +571,21 @@ extern "C" void app_main(void)
      * ───────────────────────────────────────────────────── */
     driver0.voltage_power_supply = 5;
     driver0.voltage_limit = 4.5;
-    driver0.init(0);
+    if (!driver0.init(0)) {
+        ESP_LOGE(TAG, "M0 driver initialization failed");
+        return;
+    }
 
     /* ─────────────────────────────────────────────────────
      *  Driver 1 — MCPWM group 1 (pins 26, 27, 14)
      * ───────────────────────────────────────────────────── */
     driver1.voltage_power_supply = 5;
     driver1.voltage_limit = 4.5;
-    driver1.init(1);
+    if (!driver1.init(1)) {
+        ESP_LOGE(TAG, "M1 driver initialization failed");
+        driver0.disable();
+        return;
+    }
 
     /* ─────────────────────────────────────────────────────
      *  Motor 0 — Detent knob (voltage torque mode — LOCKED)
@@ -549,7 +603,14 @@ extern "C" void app_main(void)
     motor0.torque_controller = TorqueControlType::voltage;
     motor0.voltage_limit = 4.5;
     motor0.voltage_sensor_align = 0.8;
-    motor0.LPF_velocity.Tf = 0.0015f;
+    motor0.LPF_velocity.Tf = 0.005f;  /* SimpleFOC default; filters SSI quantization */
+    motor0.PID_velocity.P = 0.02f;
+    motor0.PID_velocity.I = 4.0f;
+    motor0.PID_velocity.D = 0.0f;
+    motor0.PID_velocity.limit = 4.5f;
+    motor0.P_angle.P = 10.0f;
+    motor0.velocity_limit = 8.0f;
+    motor0.P_angle.limit = motor0.velocity_limit;
 
     motor1.linkSensor(&sensor1);
     motor1.linkDriver(&driver1);
@@ -558,31 +619,66 @@ extern "C" void app_main(void)
     motor1.torque_controller = TorqueControlType::voltage;
     motor1.voltage_limit = 4.5;
     motor1.voltage_sensor_align = 0.8;
-    motor1.LPF_velocity.Tf = 0.0015f;  /* match M0 — stable detent damping */
+    motor1.LPF_velocity.Tf = 0.005f;
+    motor1.PID_velocity.P = 0.02f;
+    motor1.PID_velocity.I = 4.0f;
+    motor1.PID_velocity.D = 0.0f;
+    motor1.PID_velocity.limit = 4.5f;
+    motor1.P_angle.P = 10.0f;
+    motor1.velocity_limit = 8.0f;
+    motor1.P_angle.limit = motor1.velocity_limit;
 
-    /* ── Init both motors in parallel (cuts boot time ~50%) ── */
+    /* ── Init both motors in parallel (separate sensors/PWM groups) ── */
     {
         SemaphoreHandle_t done_sem = xSemaphoreCreateCounting(2, 0);
-        struct motor_init_ctx { BLDCMotor *m; SemaphoreHandle_t sem; };
-        motor_init_ctx ctx0 = { &motor0, done_sem };
-        motor_init_ctx ctx1 = { &motor1, done_sem };
+        if (!done_sem) {
+            ESP_LOGE(TAG, "Unable to create motor initialization semaphore");
+            motor0.disable();
+            motor1.disable();
+            return;
+        }
+
+        struct motor_init_ctx {
+            BLDCMotor *motor;
+            SemaphoreHandle_t sem;
+            int result;
+        };
+        motor_init_ctx ctx0 = { &motor0, done_sem, 0 };
+        motor_init_ctx ctx1 = { &motor1, done_sem, 0 };
 
         auto init_task = [](void *arg) {
             motor_init_ctx *ctx = (motor_init_ctx *)arg;
-            ctx->m->init();
-            ctx->m->initFOC();
-            ctx->m->torque_controller = TorqueControlType::voltage;
+            ctx->motor->init();
+            ctx->result = ctx->motor->initFOC();
+            ctx->motor->torque_controller = TorqueControlType::voltage;
             xSemaphoreGive(ctx->sem);
             vTaskDelete(NULL);
         };
 
-        xTaskCreate(init_task, "m0_init", 4096, &ctx0, 6, NULL);
-        xTaskCreate(init_task, "m1_init", 4096, &ctx1, 6, NULL);
+        BaseType_t m0_task = xTaskCreatePinnedToCore(
+            init_task, "m0_init", 4096, &ctx0, 6, NULL, 0);
+        BaseType_t m1_task = xTaskCreatePinnedToCore(
+            init_task, "m1_init", 4096, &ctx1, 6, NULL, 1);
 
-        /* Wait for both inits to complete */
-        xSemaphoreTake(done_sem, portMAX_DELAY);
-        xSemaphoreTake(done_sem, portMAX_DELAY);
+        int tasks_started = (m0_task == pdPASS ? 1 : 0) +
+                            (m1_task == pdPASS ? 1 : 0);
+        if (tasks_started != 2) {
+            ESP_LOGE(TAG, "Motor init task creation failed (M0=%d M1=%d)",
+                     (int)m0_task, (int)m1_task);
+        }
+
+        for (int i = 0; i < tasks_started; i++) {
+            xSemaphoreTake(done_sem, portMAX_DELAY);
+        }
         vSemaphoreDelete(done_sem);
+
+        if (tasks_started != 2 || !ctx0.result || !ctx1.result) {
+            ESP_LOGE(TAG, "FOC initialization failed (M0=%d M1=%d)",
+                     ctx0.result, ctx1.result);
+            motor0.disable();
+            motor1.disable();
+            return;
+        }
     }
 
     motor1.target = 0.0f;
@@ -593,18 +689,31 @@ extern "C" void app_main(void)
     /* Try loading saved calibration from NVS */
     bool loaded = false;
     nvs_handle_t nvs_h;
-    if (nvs_open("motor_cal", NVS_READONLY, &nvs_h) == ESP_OK) {
+    if (nvs_open(MOTOR_CAL_NVS_NAMESPACE, NVS_READONLY, &nvs_h) == ESP_OK) {
         int32_t m0_raw, m1_raw, s0_raw, s1_raw;
-        if (nvs_get_i32(nvs_h, "offset_m0", &m0_raw) == ESP_OK &&
-            nvs_get_i32(nvs_h, "offset_m1", &m1_raw) == ESP_OK) {
-            s_angle_offset[0]  = *(float *)&m0_raw;
-            s_angle_offset[1]  = *(float *)&m1_raw;
+        motor_calibration_blob_t calibration = {};
+        size_t calibration_size = sizeof(calibration);
+        if (nvs_get_blob(nvs_h, MOTOR_CAL_NVS_BLOB_KEY, &calibration,
+                         &calibration_size) == ESP_OK &&
+            calibration_size == sizeof(calibration) &&
+            calibration.version == MOTOR_CAL_NVS_VERSION &&
+            isfinite(calibration.offset[0]) &&
+            isfinite(calibration.offset[1])) {
+            s_angle_offset[0] = calibration.offset[0];
+            s_angle_offset[1] = calibration.offset[1];
             loaded = true;
-            /* Sensor offsets are optional — use current reading if not stored */
+        } else if (nvs_get_i32(nvs_h, "offset_m0", &m0_raw) == ESP_OK &&
+                   nvs_get_i32(nvs_h, "offset_m1", &m1_raw) == ESP_OK) {
+            /* Backward-compatible migration path for existing devices. */
+            memcpy(&s_angle_offset[0], &m0_raw, sizeof(m0_raw));
+            memcpy(&s_angle_offset[1], &m1_raw, sizeof(m1_raw));
+            loaded = true;
+        }
+        if (loaded) {
             if (nvs_get_i32(nvs_h, "sensor_m0", &s0_raw) == ESP_OK &&
                 nvs_get_i32(nvs_h, "sensor_m1", &s1_raw) == ESP_OK) {
-                s_sensor_offset[0] = *(float *)&s0_raw;
-                s_sensor_offset[1] = *(float *)&s1_raw;
+                memcpy(&s_sensor_offset[0], &s0_raw, sizeof(s0_raw));
+                memcpy(&s_sensor_offset[1], &s1_raw, sizeof(s1_raw));
             } else {
                 s_sensor_offset[0] = sensor0.getSensorAngle();
                 s_sensor_offset[1] = sensor1.getSensorAngle();
@@ -639,33 +748,55 @@ extern "C" void app_main(void)
     /* Zero torque at idle; haptic tasks override per mode. */
     motor1.target = 0.0f;
 
-    /* ── Commander — serial command interface
-     *    A → motor 0 (knob),  B → motor 1 (disc)
-     * ───────────────────────────────────────────────────── */
+    /* USB Commander is retained only for zero calibration. Motor objects
+     * are otherwise owned exclusively by their 1 kHz tasks. */
     static Commander command = Commander(Serial);
-
-    command.add(
-        'A', [](char *c) { command.motor(&motor0, c); }, (char *)"motor 0 knob");
-    command.add(
-        'B', [](char *c) { command.motor(&motor1, c); }, (char *)"motor 1 disc");
 
     /* Zero‑point calibration — send 'Z' to lock current angle as center */
     command.add(
         'Z', [](char *) {
-            s_angle_offset[0] = motor0.shaft_angle;
-            s_angle_offset[1] = motor1.shaft_angle;
-            s_sensor_offset[0] = sensor0.getSensorAngle();  /* raw sensor — phase-wire-agnostic */
-            s_sensor_offset[1] = sensor1.getSensorAngle();
+            motor_control_calibrate_zero();
         }, (char *)"calibrate zero");
 
-    xTaskCreatePinnedToCore(motor0_knob_task, "motor0_knob",
-                            4096, NULL, 5, NULL, 0);
-    xTaskCreatePinnedToCore(motor1_disc_task, "motor1_disc",
-                            4096, NULL, 5, NULL, 1);
+    SemaphoreHandle_t control_start_gate = xSemaphoreCreateCounting(2, 0);
+    if (!control_start_gate) {
+        ESP_LOGE(TAG, "Unable to create motor control start gate");
+        motor0.disable();
+        motor1.disable();
+        return;
+    }
+    TaskHandle_t m0_control_handle = NULL;
+    TaskHandle_t m1_control_handle = NULL;
+    BaseType_t m0_control_task = xTaskCreatePinnedToCore(
+        motor0_knob_task, "motor0_knob", 4096, control_start_gate, 5,
+        &m0_control_handle, 0);
+    BaseType_t m1_control_task = xTaskCreatePinnedToCore(
+        motor1_disc_task, "motor1_disc", 4096, control_start_gate, 5,
+        &m1_control_handle, 1);
+    if (m0_control_task != pdPASS || m1_control_task != pdPASS) {
+        ESP_LOGE(TAG, "Motor control task creation failed (M0=%d M1=%d)",
+                 (int)m0_control_task, (int)m1_control_task);
+        if (m0_control_handle) vTaskDelete(m0_control_handle);
+        if (m1_control_handle) vTaskDelete(m1_control_handle);
+        vSemaphoreDelete(control_start_gate);
+        motor0.disable();
+        motor1.disable();
+        return;
+    }
+    xSemaphoreGive(control_start_gate);
+    xSemaphoreGive(control_start_gate);
 
     /* ── Snap both motors to calibrated zero on startup ── */
-    vTaskDelay(pdMS_TO_TICKS(100));  /* let motor tasks start */
-    motor_control_snap_both_to_zero();
+    if (!motor_control_snap_to_zero_wait(0x03)) {
+        ESP_LOGE(TAG, "Startup zero snap failed");
+        motor_control_estop();
+        return;
+    }
+    vSemaphoreDelete(control_start_gate);
+
+    /* PONG/status now mean both FOC loops are running at calibrated zero. */
+    uart_comm_b_set_ready(true);
+    ESP_LOGI(TAG, "Board B motor control READY");
 
     /* ── Send initial octave (0) to Board A on startup ──── */
     {

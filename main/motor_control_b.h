@@ -7,14 +7,52 @@
 #pragma once
 
 #include "core/cmd_protocol.h"
+#include "esp_err.h"
+#include <stdbool.h>
 #include <stdint.h>
+
+#define MOTOR_CAL_NVS_NAMESPACE "motor_cal"
+#define MOTOR_CAL_NVS_BLOB_KEY  "offsets_v2"
+#define MOTOR_CAL_NVS_VERSION   1U
+
+typedef struct {
+    uint32_t version;
+    float offset[2];
+} motor_calibration_blob_t;
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+/** Create per-motor command queues before UART reception starts. */
+esp_err_t motor_control_init(void);
+
+/** Latch a system-wide motor fault until reboot. */
+void motor_control_latch_fault(void);
+
+/** True after either motor reports a fatal sensor/control fault. */
+bool motor_control_system_faulted(void);
+
+/** Apply queued commands. Must be called only by the owning motor task. */
+void motor_control_process_commands(uint8_t motor_idx);
+
+/** Run an active stock SimpleFOC position command, if any. */
+bool motor_control_run_position(uint8_t motor_idx);
+
+/** True when this motor is currently under a position command. */
+bool motor_control_position_is_active(uint8_t motor_idx);
+
+/** True only for M0 note-tracking positions that allow grab override. */
+bool motor_control_position_allows_manual_override(uint8_t motor_idx);
+
+/** Publish calibrated angle readback from the owning task. */
+void motor_control_publish_angle(uint8_t motor_idx, float raw_angle_rad);
+
 /** Apply a motor mode to the specified motor. */
 void motor_control_set_mode(uint8_t motor_idx, motor_mode_t mode);
+
+/** Release M0 after a detected grab while preserving its cooldown. */
+void motor_control_manual_override_to_detent(uint8_t motor_idx);
 
 /** Set torque percentage (-100 to +100) on a motor. */
 void motor_control_set_torque(uint8_t motor_idx, int8_t torque_pct);
@@ -35,17 +73,11 @@ void motor_control_set_detents(uint8_t motor_idx, uint16_t detents);
 /** Temporarily override motor target angle (bypasses detent).
  *  Motor switches to angle control for duration_ms, then reverts.
  *  duration_ms=0 means hold until motor_control_override_clear(). */
-void motor_control_override_angle(uint8_t motor_idx, uint16_t centideg,
+bool motor_control_override_angle(uint8_t motor_idx, uint16_t centideg,
                                   uint32_t duration_ms);
 
 /** Clear an indefinite override (duration_ms=0). */
 void motor_control_override_clear(uint8_t motor_idx);
-
-/** Called from main loop: returns true if override is active. */
-bool motor_control_override_is_active(uint8_t motor_idx);
-
-/** Get the override target angle in degrees (call only if active). */
-float motor_control_get_override_angle(uint8_t motor_idx);
 
 /** Read a single motor's current angle in degrees (0.0–360.0). */
 float motor_control_get_angle_deg(uint8_t motor_idx);
@@ -62,6 +94,9 @@ void motor_control_calibrate_zero(void);
 /** Snap both motors to angle 0 without changing calibration offset. */
 void motor_control_snap_to_zero(uint8_t motor_mask);  /* 0x01=M0, 0x02=M1, 0x03=both */
 void motor_control_snap_both_to_zero(void);
+
+/** Queue an exact calibrated-zero snap and wait for the timed move to finish. */
+bool motor_control_snap_to_zero_wait(uint8_t motor_mask);
 
 /** Move a motor to a target angle (centi-degrees, 0.01° resolution).
  *  Uses angle-control mode with shortest-path rotation. */
@@ -82,15 +117,17 @@ void motor_control_release_to_detent(uint8_t motor_idx);
  *  finger can still overcome. */
 void motor_control_beat_advance(uint8_t motor_idx);
 
-/** Call from the main loop: releases a beat spring-hold after the disc has
- *  had time to settle (~300ms), restoring normal detent feel in PAUSE/EDIT. */
-void motor_control_beat_hold_poll(void);
-
 /** Get the current motor mode for a motor. */
 motor_mode_t motor_control_get_mode(uint8_t motor_idx);
 
-/** Access current detent count for haptic loop. */
-extern uint16_t s_detents[2];
+/** Get the current detent count from the task-published state. */
+uint16_t motor_control_get_detents(uint8_t motor_idx);
+
+/** Get a persistent externally commanded voltage-torque target. */
+bool motor_control_get_commanded_torque(uint8_t motor_idx, float *voltage);
+
+/** True after an emergency stop until an explicit mode command. */
+bool motor_control_is_estopped(uint8_t motor_idx);
 
 /** Zero-point calibration offset per motor (rad, from main.cpp). */
 extern float s_angle_offset[2];

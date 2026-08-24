@@ -46,6 +46,12 @@ public:
     /** Return mechanical angle in radians [0, 2π). */
     float getSensorAngle() override;
 
+    /** True after SPI setup and at least one CRC-valid SSI frame. */
+    bool isReady() const { return _ready; }
+
+    /** False after a sustained run of invalid frames; requires reboot. */
+    bool isHealthy() const { return _ready && _consecutive_invalid_reads < 10; }
+
     /** Return last-read 4-bit status field (magnetic field flags). */
     uint8_t getFieldStatus() const { return _last_status; }
 
@@ -64,5 +70,11 @@ private:
     gpio_num_t          _do_pin;
     spi_host_device_t   _host;
     spi_device_handle_t _spi_handle;
+    uint16_t            _last_angle_raw;
     uint8_t             _last_status;  /* cached status from last SSI read */
+    bool                _has_valid_angle;
+    bool                _ready;
+    uint32_t            _consecutive_invalid_reads;
+    uint32_t            _crc_error_count;
+    uint32_t            _spi_error_count;
 };

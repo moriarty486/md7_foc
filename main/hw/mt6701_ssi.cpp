@@ -17,6 +17,29 @@
 
 static const char *TAG = "MT6701SSI";
 
+/* MT6701 polynomial x^6 + x + 1, matching the vendor's 18-bit SSI
+ * payload CRC and Espressif's reference MT6701 implementation. */
+static const uint8_t s_crc6_table[64] = {
+    0x00, 0x03, 0x06, 0x05, 0x0C, 0x0F, 0x0A, 0x09,
+    0x18, 0x1B, 0x1E, 0x1D, 0x14, 0x17, 0x12, 0x11,
+    0x30, 0x33, 0x36, 0x35, 0x3C, 0x3F, 0x3A, 0x39,
+    0x28, 0x2B, 0x2E, 0x2D, 0x24, 0x27, 0x22, 0x21,
+    0x23, 0x20, 0x25, 0x26, 0x2F, 0x2C, 0x29, 0x2A,
+    0x3B, 0x38, 0x3D, 0x3E, 0x37, 0x34, 0x31, 0x32,
+    0x13, 0x10, 0x15, 0x16, 0x1F, 0x1C, 0x19, 0x1A,
+    0x0B, 0x08, 0x0D, 0x0E, 0x07, 0x04, 0x01, 0x02,
+};
+
+static uint8_t mt6701_crc6(uint32_t payload18)
+{
+    uint8_t index = (uint8_t)((payload18 >> 12) & 0x3F);
+    uint8_t block = (uint8_t)((payload18 >> 6) & 0x3F);
+    index = block ^ s_crc6_table[index];
+    block = (uint8_t)(payload18 & 0x3F);
+    index = block ^ s_crc6_table[index];
+    return s_crc6_table[index];
+}
+
 /* ─────────────────────────────────────────────────────────────────
  *  Constructor
  * ───────────────────────────────────────────────────────────────── */
@@ -27,7 +50,13 @@ MT6701SSI::MT6701SSI(gpio_num_t cs_pin, gpio_num_t clk_pin,
     , _do_pin(do_pin)
     , _host(host)
     , _spi_handle(nullptr)
+    , _last_angle_raw(0)
     , _last_status(0)
+    , _has_valid_angle(false)
+    , _ready(false)
+    , _consecutive_invalid_reads(0)
+    , _crc_error_count(0)
+    , _spi_error_count(0)
 {
 }
 
@@ -40,6 +69,7 @@ MT6701SSI::~MT6701SSI()
         spi_bus_remove_device(_spi_handle);
         _spi_handle = nullptr;
     }
+    _ready = false;
 }
 
 /* ─────────────────────────────────────────────────────────────────
@@ -47,6 +77,10 @@ MT6701SSI::~MT6701SSI()
  * ───────────────────────────────────────────────────────────────── */
 void MT6701SSI::init()
 {
+    _ready = false;
+    _has_valid_angle = false;
+    _consecutive_invalid_reads = 0;
+
     ESP_LOGI(TAG, "Initializing MT6701 SSI: CS=GPIO%d CLK=GPIO%d DO=GPIO%d  host=SPI%d",
              _cs_pin, _clk_pin, _do_pin, _host + 1);
 
@@ -81,8 +115,22 @@ void MT6701SSI::init()
         return;
     }
 
+    /* Seed the fallback angle before SimpleFOC initializes its rotation and
+     * velocity history. A disconnected or corrupt sensor must stop startup. */
+    for (int attempt = 0; attempt < 8 && !_has_valid_angle; attempt++) {
+        readRawAngle();
+    }
+    if (!_has_valid_angle) {
+        ESP_LOGE(TAG, "No CRC-valid MT6701 frame on SPI%d", _host + 1);
+        spi_bus_remove_device(_spi_handle);
+        _spi_handle = nullptr;
+        spi_bus_free(_host);
+        return;
+    }
+
     /* ── Base class init ───────────────────────────────── */
     this->Sensor::init();
+    _ready = true;
 
     ESP_LOGI(TAG, "MT6701 SSI initialized — CPR=%.0f", (double)MT6701_CPR);
 }
@@ -111,35 +159,46 @@ float MT6701SSI::getSensorAngle()
  * ───────────────────────────────────────────────────────────────── */
 uint16_t MT6701SSI::readRawAngle()
 {
-    /* ── Prepare transaction ────────────────────────────── */
-    spi_transaction_t trans = {};
-    trans.flags    = SPI_TRANS_USE_RXDATA;   /* use rx_data[] shortcut */
-    trans.length   = 0;                       /* no MOSI bits to send     */
-    trans.rxlength = 32;                      /* read 32 bits = 4 bytes   */
+    for (int attempt = 0; attempt < 3; attempt++) {
+        spi_transaction_t trans = {};
+        trans.flags    = SPI_TRANS_USE_RXDATA;
+        trans.length   = 0;
+        trans.rxlength = 32;
 
-    esp_err_t ret = spi_device_polling_transmit(_spi_handle, &trans);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "SPI transmit error: %s", esp_err_to_name(ret));
-        return 0;
+        esp_err_t ret = spi_device_polling_transmit(_spi_handle, &trans);
+        if (ret != ESP_OK) {
+            _spi_error_count++;
+            if (_spi_error_count == 1 || (_spi_error_count % 1000) == 0) {
+                ESP_LOGW(TAG, "SPI%d read errors: %lu (%s)", _host + 1,
+                         (unsigned long)_spi_error_count, esp_err_to_name(ret));
+            }
+            continue;
+        }
+
+        uint32_t raw32 = ((uint32_t)trans.rx_data[0] << 24)
+                       | ((uint32_t)trans.rx_data[1] << 16)
+                       | ((uint32_t)trans.rx_data[2] <<  8)
+                       |  (uint32_t)trans.rx_data[3];
+
+        uint32_t payload18 = (raw32 >> 13) & 0x3FFFF;
+        uint8_t received_crc = (uint8_t)((raw32 >> 7) & 0x3F);
+        uint8_t expected_crc = mt6701_crc6(payload18);
+        if (received_crc != expected_crc) {
+            _crc_error_count++;
+            if (_crc_error_count == 1 || (_crc_error_count % 1000) == 0) {
+                ESP_LOGW(TAG, "SPI%d CRC errors: %lu", _host + 1,
+                         (unsigned long)_crc_error_count);
+            }
+            continue;
+        }
+
+        _last_angle_raw = (uint16_t)((raw32 >> 17) & 0x3FFF);
+        _last_status = (uint8_t)((raw32 >> 13) & 0x0F);
+        _has_valid_angle = true;
+        _consecutive_invalid_reads = 0;
+        return _last_angle_raw;
     }
 
-    /* rx_data[0..3] contain the 4 received bytes (MSB first).
-     * Assemble into a 32-bit word.                               */
-    uint32_t raw32 = ((uint32_t)trans.rx_data[0] << 24)
-                   | ((uint32_t)trans.rx_data[1] << 16)
-                   | ((uint32_t)trans.rx_data[2] <<  8)
-                   |  (uint32_t)trans.rx_data[3];
-
-    /* ── Extract 14-bit angle ─────────────────────────────
-     * SSI frame sits at bits [31:7] of the 32-bit word.
-     * Angle is bits [30:17]:
-     *   raw32 bit 31 = dummy
-     *   raw32 bits 30..17 = angle[13:0] (14 bits)             */
-    uint16_t angle = (raw32 >> 17) & 0x3FFF;
-
-    /* ── Cache 4-bit status field ────────────────────────
-     * Status sits at raw32 bits [16:13] (SSI bits [9:6]) */
-    _last_status = (raw32 >> 13) & 0x0F;
-
-    return angle;
+    _consecutive_invalid_reads++;
+    return _last_angle_raw;
 }

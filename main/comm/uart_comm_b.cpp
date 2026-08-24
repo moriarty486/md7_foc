@@ -24,30 +24,13 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include <atomic>
 #include <string.h>
 
-/* ── Auto-positioning flag from main.cpp ── */
-extern bool s_m0_auto_positioning;
-extern bool s_m0_octave_frozen;
-extern int64_t s_m0_override_ts;
-extern bool s_m0_new_target;
-
-/* ── Beat-pulse tracking (for PLAY→PAUSE motor release) ── */
-static uint8_t  s_prev_beat_step = 0xFF;  /* 0xFF = uninitialised */
-static int64_t  s_last_beat_us   = 0;
-
-int64_t uart_comm_b_last_beat_us(void)
-{
-    return s_last_beat_us;
-}
-
-void uart_comm_b_reset_beat_tracking(void)
-{
-    s_prev_beat_step = 0xFF;
-    s_last_beat_us   = 0;
-}
-
 static const char *TAG = "UART_COMM_B";
+static std::atomic<bool> s_motors_ready{false};
+static std::atomic<uint32_t> s_status_enable_at_ms{UINT32_MAX};
+static std::atomic<uint32_t> s_last_ping_ms{0};
 
 /* ── UART configuration ──────────────────────────── */
 #define UART_PORT           UART_NUM_1
@@ -63,17 +46,14 @@ static const char *TAG = "UART_COMM_B";
 /* ── Receive state machine ───────────────────────── */
 typedef uart_rx_state_t rx_state_t;
 
-static uint8_t         s_rx_buf[UART_FRAME_MAX_TOTAL];
-static volatile rx_state_t s_rx_state = UART_RX_WAIT_SYNC;
-static volatile uint8_t    s_rx_len_remaining; /* bytes left to collect */
-static volatile uint8_t    s_frame_len;        /* LENGTH field value */
-static volatile uint8_t    s_frame_cmd;        /* CMD byte */
-static volatile uint8_t *  s_rx_write_ptr;
+static rx_state_t s_rx_state = UART_RX_WAIT_SYNC;
+static uint8_t s_rx_len_remaining;
+static uint8_t s_frame_len;
 
 /* ── Debug counters ──────────────────────────────── */
-static volatile uint32_t s_dbg_frames_ok;
-static volatile uint32_t s_dbg_frames_cs_err;
-static volatile uint32_t s_dbg_bytes_rx;
+static uint32_t s_dbg_frames_ok;
+static uint32_t s_dbg_frames_cs_err;
+static uint32_t s_dbg_bytes_rx;
 
 /* ── Command handler table ───────────────────────── */
 typedef struct {
@@ -101,10 +81,28 @@ static const cmd_info_t s_cmd_table[] = {
 static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
 {
     if (cmd == CMD_PING) {
-        /* ESP_LOGI(TAG, "<<< HEARTBEAT ping from Board A, sending PONG >>>"); */
-        uart_comm_b_send_response(CMD_PONG, NULL, 0);
+        if (s_motors_ready.load(std::memory_order_acquire)) {
+            uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+            uint32_t last_ping_ms = s_last_ping_ms.load(std::memory_order_acquire);
+            bool new_session = last_ping_ms == 0 ||
+                               (uint32_t)(now_ms - last_ping_ms) > 2000;
+            if (new_session) {
+                /* Publish the gate before PONG can wake Board A's replay. */
+                s_status_enable_at_ms.store(now_ms + 1500,
+                                            std::memory_order_release);
+            }
+            if (uart_comm_b_send_response(CMD_PONG, NULL, 0) == ESP_OK) {
+                s_last_ping_ms.store(now_ms, std::memory_order_release);
+            } else if (new_session) {
+                s_status_enable_at_ms.store(UINT32_MAX,
+                                            std::memory_order_release);
+            }
+        }
         return;
     }
+
+    /* Board A replays its complete motor table after the first PONG. */
+    if (!s_motors_ready.load(std::memory_order_acquire)) return;
 
     for (size_t i = 0; i < sizeof(s_cmd_table) / sizeof(s_cmd_table[0]); i++) {
         if (s_cmd_table[i].cmd != cmd) continue;
@@ -120,31 +118,8 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
         case CMD_SET_MOTOR_ANGLE: {
             uint8_t  motor = data[0];
             uint16_t angle = (uint16_t)((data[1] << 8) | data[2]);
-            int64_t now_ms = esp_timer_get_time() / 1000;
-
-            /* Ignore SET_ANGLE for 500ms after manual override —
-             * prevents in-flight angle commands from re-enabling
-             * auto-positioning right after the user grabbed the knob. */
-            if (motor == 0 && s_m0_override_ts != 0) {
-                int64_t since_override = esp_timer_get_time() - s_m0_override_ts;
-                if (since_override < 500000) {
-                    ESP_LOGI(TAG, "SET_ANGLE ignored (override cooldown %lldus)",
-                             since_override);
-                    break;
-                }
-                s_m0_override_ts = 0;  /* cooldown expired, resume normal */
-            }
-
-            printf("[MOTOR] %lld SET_ANGLE motor=%u angle=%u centideg (%.2f°)\n",
-                   now_ms, motor, angle, (double)(angle / 100.0f));
             ESP_LOGI(TAG, "SET_ANGLE motor=%u angle=%u (%.2f°)", motor, angle,
                      (double)(angle / 100.0f));
-            /* Signal auto-positioning active for M0 */
-            if (motor == 0) {
-                s_m0_auto_positioning = true;
-                s_m0_octave_frozen = true;
-                s_m0_new_target = true;  /* reset error detector for this new angle */
-            }
             motor_control_set_target_angle(motor, angle);
             break;
         }
@@ -163,11 +138,6 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
         case CMD_SET_MOTOR_MODE: {
             uint8_t motor = data[0];
             motor_mode_t mode = (motor_mode_t)data[1];
-            if (motor == 0) {
-                /* Board A is taking explicit control — clear the manual-
-                 * override cooldown so the next SET_ANGLE is accepted. */
-                s_m0_override_ts = 0;
-            }
             ESP_LOGI(TAG, "SET_MODE motor=%u mode=%u", motor, (unsigned)mode);
             motor_control_set_mode(motor, mode);
             break;
@@ -223,8 +193,6 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
              * only step authority (Board A follows it). */
             if (motor_cascade_is_active()) {
                 motor_control_beat_advance(1);
-                s_last_beat_us = esp_timer_get_time();
-
                 ESP_LOGI(TAG, "[SYNC] BEAT advance M1");
             }
             break;
@@ -232,13 +200,14 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
         case CMD_LOOPER_CASCADE: {
             /* Board A enables/disables M0→M1 cascade for drum looper */
             bool enable = (data[0] != 0);
-            motor_cascade_set_active(enable);
             if (enable) {
                 motor_control_set_detents(0, 4);
                 motor_control_set_detents(1, 16);
                 motor_control_set_mode(0, MOTOR_MODE_DETENT);
                 motor_control_set_mode(1, MOTOR_MODE_DETENT);
+                motor_cascade_set_active(true);
             } else {
+                motor_cascade_set_active(false);
                 /* Leave no beat spring-hold behind when looper exits */
                 motor_control_release_to_detent(1);
             }
@@ -248,16 +217,16 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
             uart_comm_b_send_response(CMD_LOOPER_CASCADE_ACK, ack, 2);
             break;
         }
+        case CMD_UART_TEST:
+            if (data_len >= 2) {
+                uart_comm_b_send_response(CMD_UART_TEST_ACK, data, data_len);
+                printf("[TEST] echo seq=%d\n",
+                       (int)(data[0] | (data[1] << 8)));
+            }
+            break;
         default:
             break;
         }
-        return;
-    }
-
-    /* UART test: echo back the exact payload with ACK command */
-    if (cmd == CMD_UART_TEST && data_len >= 2) {
-        uart_comm_b_send_response(CMD_UART_TEST_ACK, data, data_len);
-        printf("[TEST] echo seq=%d\n", (int)(data[0] | (data[1] << 8)));
         return;
     }
 
@@ -340,21 +309,42 @@ static void uart_event_task(void *pvParameters)
 
 /* ── Public API ──────────────────────────────────── */
 
+void uart_comm_b_set_ready(bool ready)
+{
+    if (!ready) {
+        s_status_enable_at_ms.store(UINT32_MAX, std::memory_order_release);
+        s_last_ping_ms.store(0, std::memory_order_release);
+    }
+    s_motors_ready.store(ready, std::memory_order_release);
+}
+
+bool uart_comm_b_is_ready(void)
+{
+    return s_motors_ready.load(std::memory_order_acquire);
+}
+
+bool uart_comm_b_status_enabled(void)
+{
+    if (!s_motors_ready.load(std::memory_order_acquire)) return false;
+    uint32_t enable_at = s_status_enable_at_ms.load(std::memory_order_acquire);
+    uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    return enable_at != UINT32_MAX && (int32_t)(now_ms - enable_at) >= 0;
+}
+
 esp_err_t uart_comm_b_init(uint32_t baud_rate)
 {
     if (baud_rate == 0) {
         baud_rate = UART_BAUD_DEFAULT;
     }
 
-    uart_config_t uart_config = {
-        .baud_rate           = (int)baud_rate,
-        .data_bits           = UART_DATA_8_BITS,
-        .parity              = UART_PARITY_DISABLE,
-        .stop_bits           = UART_STOP_BITS_1,
-        .flow_ctrl           = UART_HW_FLOWCTRL_DISABLE,
-        .rx_flow_ctrl_thresh = 0,
-        .source_clk          = UART_SCLK_DEFAULT,
-    };
+    uart_config_t uart_config = {};
+    uart_config.baud_rate = (int)baud_rate;
+    uart_config.data_bits = UART_DATA_8_BITS;
+    uart_config.parity = UART_PARITY_DISABLE;
+    uart_config.stop_bits = UART_STOP_BITS_1;
+    uart_config.flow_ctrl = UART_HW_FLOWCTRL_DISABLE;
+    uart_config.rx_flow_ctrl_thresh = 0;
+    uart_config.source_clk = UART_SCLK_DEFAULT;
 
     esp_err_t err = uart_param_config(UART_PORT, &uart_config);
     if (err != ESP_OK) {

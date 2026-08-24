@@ -29,6 +29,15 @@ extern "C" {
  */
 esp_err_t uart_comm_b_init(uint32_t baud_rate);
 
+/** Publish whether both motors completed FOC initialization successfully. */
+void uart_comm_b_set_ready(bool ready);
+
+/** Return true only after both motor control tasks are running. */
+bool uart_comm_b_is_ready(void);
+
+/** True after READY was acknowledged to Board A and its replay window elapsed. */
+bool uart_comm_b_status_enabled(void);
+
 /**
  * Send a response frame back to Board A.
  *
@@ -52,19 +61,6 @@ esp_err_t uart_comm_b_send_response(uint8_t cmd, const uint8_t *data,
  */
 esp_err_t uart_comm_b_send_command(uint8_t cmd, const uint8_t *data,
                                    size_t len);
-
-/**
- * Get the timestamp (us) of the last received BEAT_PULSE.
- * Returns 0 if no beat has ever been received.
- * Used by the main loop to detect PLAY→PAUSE and release motors.
- */
-int64_t uart_comm_b_last_beat_us(void);
-
-/**
- * Reset beat-pulse tracking state (prev step → uninitialised).
- * Call when releasing motors back to detent after a beat timeout.
- */
-void uart_comm_b_reset_beat_tracking(void);
 
 #ifdef __cplusplus
 }

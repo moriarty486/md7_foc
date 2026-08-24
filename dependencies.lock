@@ -6,7 +6,7 @@ dependencies:
       require: private
       version: '>=4.4'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 2.3.0~3
   espressif/cmake_utilities:
@@ -59,7 +59,7 @@ dependencies:
       require: private
       version: '>=4.0'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 1.5.1
   espressif/iqmath:
@@ -77,8 +77,10 @@ dependencies:
       type: idf
     version: 5.5.3
 direct_dependencies:
+- espressif/arduino-foc
 - espressif/esp_simplefoc
+- espressif/i2c_bus
 - idf
-manifest_hash: 006404edd755fe2daddf30ad42f496cee04cdc0cfd5a105b08912e0cebfaaddb
+manifest_hash: dd0e8b16a0f1dc94b4f1566da0e18b9129bef9354a68968e0ab77b767755a6d8
 target: esp32
 version: 2.0.0
