@@ -50,6 +50,8 @@ static const char *TAG = "FOC";
 #define DETENT_SADDLE_START     0.50f  /* taper over outer half of each cell */
 #define KNOB_DAMPING            0.05f  /* V/(rad/s) */
 
+#define POSITION_VELOCITY_FILTER  0.010f  /* stable damping above SSI noise */
+
 /* ── Knob state ────────────────────────────────────────────────── */
 static int8_t   s_last_octave   = 0;
 float   s_angle_offset[2] = {0.0f, 0.0f};  /* zero‑point calibration */
@@ -210,6 +212,15 @@ static void motor0_knob_task(void *arg)
     bool motor_disabled = false;
 
     for (;;) {
+        if (motor_control_system_faulted()) {
+            if (!motor_disabled) {
+                motor_disabled = true;
+                motor0.disable();
+            }
+            uart_comm_b_set_ready(false);
+            vTaskDelayUntil(&last_wake, period);
+            continue;
+        }
         /* ── FOC current sensing ───────────────────────── */
         motor0.loopFOC();
         if (!sensor0.isHealthy()) {
@@ -219,15 +230,6 @@ static void motor0_knob_task(void *arg)
                 motor_control_latch_fault();
                 uart_comm_b_set_ready(false);
             }
-        }
-        if (motor_control_system_faulted()) {
-            if (!motor_disabled) {
-                motor_disabled = true;
-                motor0.disable();
-            }
-            uart_comm_b_set_ready(false);
-            vTaskDelayUntil(&last_wake, period);
-            continue;
         }
         motor_control_process_commands(0);
 
@@ -273,7 +275,7 @@ static void motor0_knob_task(void *arg)
                 torque = detent_torque;
             }
             torque += motor_control_get_haptic_voltage(0);
-            motor0.target = torque;
+            motor0.target = motor_control_apply_polarity(0, torque);
             motor0.move();
         }
         motor_control_publish_angle(0, motor0.shaft_angle);
@@ -443,15 +445,6 @@ static void motor1_disc_task(void *arg)
     uint32_t last_mag_check_ms = 0;
 
     for (;;) {
-        motor1.loopFOC();
-        if (!sensor1.isHealthy()) {
-            if (!sensor_faulted) {
-                sensor_faulted = true;
-                ESP_LOGE(TAG, "M1 encoder unhealthy; disabling motor control");
-                motor_control_latch_fault();
-                uart_comm_b_set_ready(false);
-            }
-        }
         if (motor_control_system_faulted()) {
             if (!motor_disabled) {
                 motor_disabled = true;
@@ -460,6 +453,15 @@ static void motor1_disc_task(void *arg)
             uart_comm_b_set_ready(false);
             vTaskDelayUntil(&last_wake, period);
             continue;
+        }
+        motor1.loopFOC();
+        if (!sensor1.isHealthy()) {
+            if (!sensor_faulted) {
+                sensor_faulted = true;
+                ESP_LOGE(TAG, "M1 encoder unhealthy; disabling motor control");
+                motor_control_latch_fault();
+                uart_comm_b_set_ready(false);
+            }
         }
         motor_control_process_commands(1);
 
@@ -490,7 +492,7 @@ static void motor1_disc_task(void *arg)
                     ? 0.0f : -DISC_DAMPING * velocity;
             }
             torque += motor_control_get_haptic_voltage(1);
-            motor1.target = torque;
+            motor1.target = motor_control_apply_polarity(1, torque);
             motor1.move();
         }
         motor_control_publish_angle(1, motor1.shaft_angle);
@@ -533,13 +535,9 @@ extern "C" void app_main(void)
 
     Serial.begin(115200);  /* needed for Commander input */
 
-    /* ── UART — inter‑board command link
-     *  RX=GPIO16 ← Board A TX (GPIO3)
-     *  TX=GPIO4  → Board A RX (GPIO46)
-     * ───────────────────────────────────────────────────── */
+    /* Prepare motor command ownership before runtime tasks. The UART is
+     * intentionally started after blocking SimpleFOC alignment completes. */
     ESP_ERROR_CHECK(motor_control_init());
-    ESP_ERROR_CHECK(uart_comm_b_init(460800));
-    uart_comm_b_set_ready(false);
     motor_cascade_init();
 
     /* ─────────────────────────────────────────────────────
@@ -603,14 +601,7 @@ extern "C" void app_main(void)
     motor0.torque_controller = TorqueControlType::voltage;
     motor0.voltage_limit = 4.5;
     motor0.voltage_sensor_align = 0.8;
-    motor0.LPF_velocity.Tf = 0.005f;  /* SimpleFOC default; filters SSI quantization */
-    motor0.PID_velocity.P = 0.02f;
-    motor0.PID_velocity.I = 4.0f;
-    motor0.PID_velocity.D = 0.0f;
-    motor0.PID_velocity.limit = 4.5f;
-    motor0.P_angle.P = 10.0f;
-    motor0.velocity_limit = 8.0f;
-    motor0.P_angle.limit = motor0.velocity_limit;
+    motor0.LPF_velocity.Tf = POSITION_VELOCITY_FILTER;
 
     motor1.linkSensor(&sensor1);
     motor1.linkDriver(&driver1);
@@ -619,14 +610,7 @@ extern "C" void app_main(void)
     motor1.torque_controller = TorqueControlType::voltage;
     motor1.voltage_limit = 4.5;
     motor1.voltage_sensor_align = 0.8;
-    motor1.LPF_velocity.Tf = 0.005f;
-    motor1.PID_velocity.P = 0.02f;
-    motor1.PID_velocity.I = 4.0f;
-    motor1.PID_velocity.D = 0.0f;
-    motor1.PID_velocity.limit = 4.5f;
-    motor1.P_angle.P = 10.0f;
-    motor1.velocity_limit = 8.0f;
-    motor1.P_angle.limit = motor1.velocity_limit;
+    motor1.LPF_velocity.Tf = POSITION_VELOCITY_FILTER;
 
     /* ── Init both motors in parallel (separate sensors/PWM groups) ── */
     {
@@ -680,6 +664,12 @@ extern "C" void app_main(void)
             return;
         }
     }
+
+    /* ── UART — inter-board command link
+     *  RX=GPIO16 ← Board A TX/GPIO3; TX=GPIO4 → Board A RX/GPIO46.
+     *  It starts here so every accepted E-stop is immediately actionable. */
+    ESP_ERROR_CHECK(uart_comm_b_init(460800));
+    uart_comm_b_set_ready(false);
 
     motor1.target = 0.0f;
 

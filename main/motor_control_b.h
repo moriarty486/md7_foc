@@ -36,7 +36,7 @@ bool motor_control_system_faulted(void);
 /** Apply queued commands. Must be called only by the owning motor task. */
 void motor_control_process_commands(uint8_t motor_idx);
 
-/** Run an active stock SimpleFOC position command, if any. */
+/** Run an active bounded voltage-torque position command, if any. */
 bool motor_control_run_position(uint8_t motor_idx);
 
 /** True when this motor is currently under a position command. */
@@ -67,6 +67,9 @@ void motor_control_cascade_nudge(uint8_t motor_idx, int8_t direction, uint8_t st
 /** Get active haptic voltage (call before move(), returns 0 if none). */
 float motor_control_get_haptic_voltage(uint8_t motor_idx);
 
+/** Convert direction-corrected torque voltage to this board's phase convention. */
+float motor_control_apply_polarity(uint8_t motor_idx, float coordinate_voltage);
+
 /** Set detent count for haptic notch spacing. */
 void motor_control_set_detents(uint8_t motor_idx, uint16_t detents);
 
@@ -85,6 +88,9 @@ float motor_control_get_angle_deg(uint8_t motor_idx);
 /** Read both motor angles in degrees. */
 void motor_control_get_both_angles_deg(float *m0_deg, float *m1_deg);
 
+/** Read the latest owner-published direction-corrected velocity. */
+float motor_control_get_velocity_rad_s(uint8_t motor_idx);
+
 /** Emergency stop: zero torque on both motors. */
 void motor_control_estop(void);
 
@@ -95,16 +101,16 @@ void motor_control_calibrate_zero(void);
 void motor_control_snap_to_zero(uint8_t motor_mask);  /* 0x01=M0, 0x02=M1, 0x03=both */
 void motor_control_snap_both_to_zero(void);
 
-/** Queue an exact calibrated-zero snap and wait for the timed move to finish. */
+/** Queue an exact calibrated-zero snap and wait until both angle and speed settle. */
 bool motor_control_snap_to_zero_wait(uint8_t motor_mask);
 
 /** Move a motor to a target angle (centi-degrees, 0.01° resolution).
- *  Uses angle-control mode with shortest-path rotation. */
+ *  Uses bounded voltage-torque control with shortest-path rotation. */
 void motor_control_set_target_angle(uint8_t motor_idx, uint16_t centidegrees);
 
 /** Move a motor by a relative delta angle (degrees, positive=CW, negative=CCW).
  *  Always rotates in the specified direction — no shortest-path shortcut.
- *  Switches motor to angle-control mode. */
+ *  Uses the bounded voltage-torque position controller. */
 void motor_control_move_delta(uint8_t motor_idx, float delta_deg);
 
 /** Release a motor from angle-control back to detent mode.

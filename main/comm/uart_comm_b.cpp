@@ -31,6 +31,15 @@ static const char *TAG = "UART_COMM_B";
 static std::atomic<bool> s_motors_ready{false};
 static std::atomic<uint32_t> s_status_enable_at_ms{UINT32_MAX};
 static std::atomic<uint32_t> s_last_ping_ms{0};
+static std::atomic<bool> s_calibration_running{false};
+
+static void calibration_task(void *arg)
+{
+    (void)arg;
+    motor_control_calibrate_zero();
+    s_calibration_running.store(false, std::memory_order_release);
+    vTaskDelete(NULL);
+}
 
 /* ── UART configuration ──────────────────────────── */
 #define UART_PORT           UART_NUM_1
@@ -73,6 +82,7 @@ static const cmd_info_t s_cmd_table[] = {
     {CMD_SNAP_TO_ZERO,      2},   /* CMD + motor_mask */
     {CMD_BEAT_PULSE,        3},   /* CMD + step + velocity — haptic beat */
     {CMD_LOOPER_CASCADE,    2},   /* CMD + enable (0/1) */
+    {CMD_MOTOR_ESTOP,       1},   /* CMD only — accepted before READY */
     {CMD_UART_TEST,         4},   /* CMD + seq_hi + seq_lo + (payload ≥ 1) — min len */
     {CMD_PING,              1},   /* CMD only */
 };
@@ -98,6 +108,13 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
                                             std::memory_order_release);
             }
         }
+        return;
+    }
+
+    if (cmd == CMD_MOTOR_ESTOP) {
+        ESP_LOGE(TAG, "MOTOR E-STOP received");
+        motor_control_latch_fault();
+        uart_comm_b_set_ready(false);
         return;
     }
 
@@ -178,7 +195,18 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
         }
         case CMD_CALIBRATE_ZERO:
             ESP_LOGW(TAG, "!!! CMD_CALIBRATE_ZERO (0x18) received !!!");
-            motor_control_calibrate_zero();
+            if (!s_calibration_running.exchange(true,
+                                                std::memory_order_acq_rel)) {
+                BaseType_t created = xTaskCreate(
+                    calibration_task, "motor_cal", 4096, NULL, 3, NULL);
+                if (created != pdPASS) {
+                    s_calibration_running.store(false,
+                                                std::memory_order_release);
+                    ESP_LOGE(TAG, "Calibration task creation failed");
+                }
+            } else {
+                ESP_LOGW(TAG, "Calibration already running");
+            }
             break;
         case CMD_SNAP_TO_ZERO: {
             uint8_t mask = data[0];
@@ -217,6 +245,9 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
             uart_comm_b_send_response(CMD_LOOPER_CASCADE_ACK, ack, 2);
             break;
         }
+        case CMD_MOTOR_ESTOP:
+            /* Handled before READY and before table dispatch above. */
+            break;
         case CMD_UART_TEST:
             if (data_len >= 2) {
                 uart_comm_b_send_response(CMD_UART_TEST_ACK, data, data_len);

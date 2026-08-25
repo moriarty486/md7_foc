@@ -69,15 +69,41 @@ typedef enum {
 } position_source_t;
 
 #define MOTOR_COMMAND_QUEUE_DEPTH 32
+#define SNAP_TIMEOUT_US          5000000LL
+#define SNAP_SETTLE_US            200000LL
+#define SNAP_ANGLE_TOL_RAD       (2.0f * (float)M_PI / 180.0f)
+#define SNAP_VELOCITY_TOL_RAD_S   0.25f
+
+/* GB2205 + aluminum-disc outer position loop. SimpleFOC still owns FOC
+ * commutation; this bounded voltage-torque controller replaces the port's
+ * runaway angle/velocity cascade. The sign matches the hardware-proven
+ * detent spring: positive torque increases direction-corrected shaft_angle. */
+#define POSITION_ANGLE_TO_VEL       2.00f
+#define POSITION_VELOCITY_LIMIT     1.50f
+#define POSITION_VELOCITY_KP        0.45f
+#define POSITION_VELOCITY_KI        0.80f
+#define POSITION_INTEGRAL_LIMIT_V   0.25f
+#define POSITION_OUTPUT_LIMIT_V     0.80f
+#define POSITION_OUTPUT_RAMP_UP_V_S 20.00f
+#define POSITION_OVERSPEED_RAD_S    3.00f
+#define POSITION_OVERSPEED_CONFIRM_US 50000LL
+#define POSITION_ACCEL_PRODUCT_MIN   0.02f
+
+/* FOC alignment makes voltage.q follow direction-corrected shaft coordinates.
+ * Both motors use this convention; the prior stable detent implementation and
+ * the latest signed runaway trace confirm negative Uq produced negative shaft
+ * velocity. Keep these explicit for board-revision phase wiring changes. */
+static constexpr int8_t MOTOR_TORQUE_SIGN[2] = { 1, 1 };
 
 static QueueHandle_t s_command_queue[2] = { NULL, NULL };
 static std::atomic<bool> s_system_fault{false};
 static std::atomic<uint8_t> s_mode[2] = {
     (uint8_t)MOTOR_MODE_DETENT,
-    (uint8_t)MOTOR_MODE_FREE_SPIN,
+    (uint8_t)MOTOR_MODE_DETENT,
 };
 static std::atomic<uint16_t> s_detents[2] = { 5, 5 };
 static std::atomic<float> s_angle_deg[2] = { 0.0f, 0.0f };
+static std::atomic<float> s_velocity_rad_s[2] = { 0.0f, 0.0f };
 static std::atomic<float> s_calibration_candidate[2] = { 0.0f, 0.0f };
 static std::atomic<float> s_calibration_commit_offset[2] = { 0.0f, 0.0f };
 static std::atomic<uint32_t> s_calibration_commit_generation{0};
@@ -89,6 +115,19 @@ static float s_position_target_raw_rad[2] = { 0.0f, 0.0f };
 static bool s_position_active[2] = { false, false };
 static bool s_position_angle_engaged[2] = { false, false };
 static bool s_position_manual_override[2] = { false, false };
+static position_source_t s_position_source[2] = {
+    POSITION_SOURCE_TRACK, POSITION_SOURCE_TRACK
+};
+static int64_t s_position_started_at[2] = { 0, 0 };
+static int64_t s_position_timeout_at[2] = { 0, 0 };
+static int64_t s_position_settle_since[2] = { 0, 0 };
+static std::atomic<bool> s_snap_completed_ok[2] = { false, false };
+static bool s_snap_settle_notified[2] = { false, false };
+static std::atomic<bool> s_snap_group_validated[2] = { false, false };
+static float s_position_integral_v[2] = { 0.0f, 0.0f };
+static float s_position_output_v[2] = { 0.0f, 0.0f };
+static int64_t s_position_update_at[2] = { 0, 0 };
+static int64_t s_position_overspeed_since[2] = { 0, 0 };
 static int64_t s_position_release_at[2] = { 0, 0 };
 static TaskHandle_t s_position_notify_task[2] = { NULL, NULL };
 static int64_t s_position_kick_until[2] = { 0, 0 };
@@ -293,6 +332,14 @@ void motor_control_publish_angle(uint8_t motor_idx, float raw_angle_rad)
     deg = fmodf(deg, 360.0f);
     if (deg < 0.0f) deg += 360.0f;
     s_angle_deg[motor_idx].store(deg, std::memory_order_release);
+    s_velocity_rad_s[motor_idx].store(
+        motor_for(motor_idx)->shaft_velocity, std::memory_order_release);
+}
+
+float motor_control_get_velocity_rad_s(uint8_t motor_idx)
+{
+    if (motor_idx > 1) return 0.0f;
+    return s_velocity_rad_s[motor_idx].load(std::memory_order_acquire);
 }
 
 static float wrap_2pi(float angle)
@@ -314,7 +361,13 @@ static void configure_torque_owned(uint8_t motor_idx, float target)
     BLDCMotor *motor = motor_for(motor_idx);
     motor->controller = MotionControlType::torque;
     motor->torque_controller = TorqueControlType::voltage;
-    motor->target = target;
+    motor->target = (float)MOTOR_TORQUE_SIGN[motor_idx] * target;
+}
+
+float motor_control_apply_polarity(uint8_t motor_idx, float coordinate_voltage)
+{
+    if (motor_idx > 1) return 0.0f;
+    return (float)MOTOR_TORQUE_SIGN[motor_idx] * coordinate_voltage;
 }
 
 static void clear_position_owned(uint8_t motor_idx)
@@ -322,6 +375,14 @@ static void clear_position_owned(uint8_t motor_idx)
     s_position_active[motor_idx] = false;
     s_position_angle_engaged[motor_idx] = false;
     s_position_manual_override[motor_idx] = false;
+    s_position_started_at[motor_idx] = 0;
+    s_position_timeout_at[motor_idx] = 0;
+    s_position_settle_since[motor_idx] = 0;
+    s_snap_settle_notified[motor_idx] = false;
+    s_position_integral_v[motor_idx] = 0.0f;
+    s_position_output_v[motor_idx] = 0.0f;
+    s_position_update_at[motor_idx] = 0;
+    s_position_overspeed_since[motor_idx] = 0;
     s_position_release_at[motor_idx] = 0;
     s_position_notify_task[motor_idx] = NULL;
     s_position_kick_until[motor_idx] = 0;
@@ -329,13 +390,12 @@ static void clear_position_owned(uint8_t motor_idx)
     if (motor_idx == 0) s_m0_auto_positioning = false;
 }
 
-static void engage_angle_owned(uint8_t motor_idx)
+static void engage_position_owned(uint8_t motor_idx)
 {
     BLDCMotor *motor = motor_for(motor_idx);
-    motor->controller = MotionControlType::angle;
+    motor->controller = MotionControlType::torque;
     motor->torque_controller = TorqueControlType::voltage;
-    motor->PID_velocity.reset();
-    motor->target = s_position_target_raw_rad[motor_idx];
+    motor->target = 0.0f;
     s_position_angle_engaged[motor_idx] = true;
 }
 
@@ -345,12 +405,31 @@ static void arm_position_raw_owned(uint8_t motor_idx, float target_raw,
                                    float kick_voltage, uint32_t kick_ms,
                                    TaskHandle_t notify_task = NULL)
 {
+    BLDCMotor *motor = motor_for(motor_idx);
+    float previous_output = motor->controller == MotionControlType::torque
+        ? motor->target * (float)MOTOR_TORQUE_SIGN[motor_idx] : 0.0f;
     s_position_target_raw_rad[motor_idx] = target_raw;
     s_position_target_cal_rad[motor_idx] = wrap_2pi(target_cal);
+    int64_t now = esp_timer_get_time();
     s_position_active[motor_idx] = true;
     s_position_manual_override[motor_idx] = (source == POSITION_SOURCE_TRACK);
+    s_position_source[motor_idx] = source;
+    s_position_started_at[motor_idx] = now;
+    s_position_timeout_at[motor_idx] = source == POSITION_SOURCE_SNAP
+        ? now + SNAP_TIMEOUT_US : 0;
+    s_position_settle_since[motor_idx] = 0;
+    s_position_integral_v[motor_idx] = 0.0f;
+    s_position_output_v[motor_idx] = previous_output;
+    s_position_update_at[motor_idx] = now;
+    s_position_overspeed_since[motor_idx] = 0;
+    if (source == POSITION_SOURCE_SNAP) {
+        s_snap_completed_ok[motor_idx].store(false, std::memory_order_release);
+        s_snap_settle_notified[motor_idx] = false;
+        s_snap_group_validated[motor_idx].store(false,
+                                                 std::memory_order_release);
+    }
     s_position_release_at[motor_idx] = duration_ms == 0
-        ? 0 : esp_timer_get_time() + (int64_t)duration_ms * 1000;
+        ? 0 : now + (int64_t)duration_ms * 1000;
     s_position_notify_task[motor_idx] = notify_task;
     s_position_kick_until[motor_idx] = kick_ms == 0
         ? 0 : esp_timer_get_time() + (int64_t)kick_ms * 1000;
@@ -358,8 +437,12 @@ static void arm_position_raw_owned(uint8_t motor_idx, float target_raw,
     s_position_angle_engaged[motor_idx] = false;
     s_commanded_torque_active[motor_idx] = false;
     s_estopped[motor_idx] = false;
-    if (kick_ms > 0) configure_torque_owned(motor_idx, kick_voltage);
-    else engage_angle_owned(motor_idx);
+    if (kick_ms > 0) {
+        configure_torque_owned(motor_idx, kick_voltage);
+        s_position_output_v[motor_idx] = kick_voltage;
+    } else {
+        engage_position_owned(motor_idx);
+    }
 
     if (motor_idx == 0 && source == POSITION_SOURCE_TRACK) {
         s_m0_auto_positioning = true;
@@ -433,6 +516,21 @@ void motor_control_process_commands(uint8_t motor_idx)
         switch (command.type) {
         case MOTOR_CMD_SET_MODE: {
             int64_t grab_timestamp = s_m0_override_ts;
+            if (s_position_active[motor_idx] &&
+                s_position_source[motor_idx] == POSITION_SOURCE_SNAP) {
+                if (s_snap_group_validated[motor_idx].load(
+                        std::memory_order_acquire)) {
+                    /* Startup barrier validated this motor while it was held
+                     * at zero. Board A's first real mode now owns it. */
+                    apply_mode_owned(motor_idx, command.mode);
+                } else {
+                    /* A mode arrived during motion: defer it until the snap
+                     * settles instead of cancelling the position command. */
+                    s_mode[motor_idx].store((uint8_t)command.mode,
+                                            std::memory_order_release);
+                }
+                break;
+            }
             apply_mode_owned(motor_idx, command.mode);
             if (motor_idx == 0 && command.signed_value != 0) {
                 s_m0_override_ts = grab_timestamp;
@@ -440,6 +538,10 @@ void motor_control_process_commands(uint8_t motor_idx)
             break;
         }
         case MOTOR_CMD_SET_TORQUE:
+            if (s_position_active[motor_idx] &&
+                s_position_source[motor_idx] == POSITION_SOURCE_SNAP &&
+                !s_snap_group_validated[motor_idx].load(
+                    std::memory_order_acquire)) break;
             clear_position_owned(motor_idx);
             if (motor_idx == 0) s_m0_octave_frozen = false;
             s_estopped[motor_idx] = false;
@@ -462,6 +564,10 @@ void motor_control_process_commands(uint8_t motor_idx)
                      (unsigned)command.value_u16);
             break;
         case MOTOR_CMD_SET_POSITION:
+            if (s_position_active[motor_idx] &&
+                s_position_source[motor_idx] == POSITION_SOURCE_SNAP &&
+                !s_snap_group_validated[motor_idx].load(
+                    std::memory_order_acquire)) break;
             if (motor_idx == 0 && s_m0_override_ts != 0) {
                 int64_t elapsed = esp_timer_get_time() - s_m0_override_ts;
                 if (elapsed < 500000) {
@@ -476,11 +582,25 @@ void motor_control_process_commands(uint8_t motor_idx)
                 0, POSITION_SOURCE_TRACK, 0.0f, 0);
             break;
         case MOTOR_CMD_SNAP_ZERO:
-            arm_position_calibrated_owned(motor_idx, 0.0f, 800,
+            if (s_position_active[motor_idx] &&
+                s_position_source[motor_idx] == POSITION_SOURCE_SNAP &&
+                !s_snap_group_validated[motor_idx].load(
+                    std::memory_order_acquire)) break;
+            arm_position_calibrated_owned(motor_idx, 0.0f, 0,
                                           POSITION_SOURCE_SNAP, 0.0f, 0,
                                           command.notify_task);
+            ESP_LOGI(TAG, "Motor %u zero snap start: angle=%.2f deg vel=%.2f rad/s",
+                     motor_idx,
+                     (double)(wrap_2pi(motor->shaft_angle -
+                                       s_angle_offset[motor_idx]) *
+                              180.0f / (float)M_PI),
+                     (double)motor->shaft_velocity);
             break;
         case MOTOR_CMD_BEAT_ADVANCE: {
+            if (s_position_active[motor_idx] &&
+                s_position_source[motor_idx] == POSITION_SOURCE_SNAP &&
+                !s_snap_group_validated[motor_idx].load(
+                    std::memory_order_acquire)) break;
             uint16_t detents = motor_control_get_detents(motor_idx);
             float step = 2.0f * (float)M_PI / (float)detents;
             float current_cal = wrap_2pi(motor->shaft_angle -
@@ -493,15 +613,27 @@ void motor_control_process_commands(uint8_t motor_idx)
             break;
         }
         case MOTOR_CMD_OVERRIDE_POSITION:
+            if (s_position_active[motor_idx] &&
+                s_position_source[motor_idx] == POSITION_SOURCE_SNAP &&
+                !s_snap_group_validated[motor_idx].load(
+                    std::memory_order_acquire)) break;
             arm_position_calibrated_owned(
                 motor_idx,
                 (float)command.value_u16 * (float)M_PI / 18000.0f,
                 command.duration_ms, POSITION_SOURCE_OVERRIDE, 0.0f, 0);
             break;
         case MOTOR_CMD_CLEAR_POSITION:
+            if (s_position_active[motor_idx] &&
+                s_position_source[motor_idx] == POSITION_SOURCE_SNAP &&
+                !s_snap_group_validated[motor_idx].load(
+                    std::memory_order_acquire)) break;
             apply_mode_owned(motor_idx, motor_control_get_mode(motor_idx));
             break;
         case MOTOR_CMD_MOVE_DELTA: {
+            if (s_position_active[motor_idx] &&
+                s_position_source[motor_idx] == POSITION_SOURCE_SNAP &&
+                !s_snap_group_validated[motor_idx].load(
+                    std::memory_order_acquire)) break;
             float delta = command.value_float * (float)M_PI / 180.0f;
             float base_raw = s_position_active[motor_idx]
                 ? s_position_target_raw_rad[motor_idx] : motor->shaft_angle;
@@ -534,6 +666,70 @@ bool motor_control_run_position(uint8_t motor_idx)
     if (motor_idx > 1 || !s_position_active[motor_idx]) return false;
 
     int64_t now = esp_timer_get_time();
+    BLDCMotor *motor = motor_for(motor_idx);
+    float position_error = s_position_target_raw_rad[motor_idx] -
+                           motor->shaft_angle;
+    if (s_position_source[motor_idx] != POSITION_SOURCE_DELTA) {
+        position_error = wrap_pi(position_error);
+    }
+    float velocity = motor->shaft_velocity;
+
+    if (s_position_source[motor_idx] == POSITION_SOURCE_SNAP) {
+        bool settled = fabsf(position_error) <= SNAP_ANGLE_TOL_RAD &&
+                       fabsf(velocity) <= SNAP_VELOCITY_TOL_RAD_S;
+        if (settled) {
+            if (s_position_settle_since[motor_idx] == 0) {
+                s_position_settle_since[motor_idx] = now;
+            }
+            if (!s_snap_settle_notified[motor_idx] &&
+                (now - s_position_settle_since[motor_idx]) >= SNAP_SETTLE_US) {
+                TaskHandle_t notify_task = s_position_notify_task[motor_idx];
+                int64_t elapsed_ms = (now - s_position_started_at[motor_idx]) / 1000;
+                s_snap_completed_ok[motor_idx].store(true,
+                                                      std::memory_order_release);
+                s_snap_settle_notified[motor_idx] = true;
+                s_position_timeout_at[motor_idx] = 0;
+                motor_control_publish_angle(motor_idx, motor->shaft_angle);
+                ESP_LOGI(TAG,
+                         "Motor %u zero settled: err=%.2f deg vel=%.2f rad/s time=%lld ms",
+                         motor_idx,
+                         (double)(fabsf(position_error) * 180.0f / (float)M_PI),
+                         (double)fabsf(velocity), elapsed_ms);
+                if (notify_task) {
+                    /* Synchronous group snap: keep actively holding zero
+                     * until the coordinator validates every requested motor. */
+                    s_position_notify_task[motor_idx] = NULL;
+                    xTaskNotifyGive(notify_task);
+                } else {
+                    apply_mode_owned(motor_idx,
+                                     motor_control_get_mode(motor_idx));
+                    if (!s_position_active[motor_idx]) return false;
+                }
+            }
+        } else if (!s_snap_settle_notified[motor_idx]) {
+            s_position_settle_since[motor_idx] = 0;
+        }
+
+        if (s_position_timeout_at[motor_idx] != 0 &&
+            now >= s_position_timeout_at[motor_idx]) {
+            TaskHandle_t notify_task = s_position_notify_task[motor_idx];
+            s_snap_completed_ok[motor_idx].store(false,
+                                                  std::memory_order_release);
+            motor_control_publish_angle(motor_idx, motor->shaft_angle);
+            ESP_LOGE(TAG,
+                     "Motor %u zero settle timeout: err=%+.2f deg vel=%+.2f rad/s cmd=%+.2f V int=%+.2f V sign=%+d",
+                     motor_idx,
+                     (double)(position_error * 180.0f / (float)M_PI),
+                     (double)velocity,
+                     (double)s_position_output_v[motor_idx],
+                     (double)s_position_integral_v[motor_idx],
+                     MOTOR_TORQUE_SIGN[motor_idx]);
+            apply_mode_owned(motor_idx, motor_control_get_mode(motor_idx));
+            if (notify_task) xTaskNotifyGive(notify_task);
+            if (!s_position_active[motor_idx]) return false;
+        }
+    }
+
     if (s_position_release_at[motor_idx] != 0 &&
         now >= s_position_release_at[motor_idx]) {
         TaskHandle_t notify_task = s_position_notify_task[motor_idx];
@@ -542,17 +738,116 @@ bool motor_control_run_position(uint8_t motor_idx)
         if (!s_position_active[motor_idx]) return false;
     }
 
-    BLDCMotor *motor = motor_for(motor_idx);
     if (s_position_kick_until[motor_idx] != 0 &&
         now < s_position_kick_until[motor_idx]) {
         configure_torque_owned(motor_idx, s_position_kick_voltage[motor_idx]);
+        s_position_output_v[motor_idx] = s_position_kick_voltage[motor_idx];
+        s_position_update_at[motor_idx] = now;
         motor->move();
         return true;
     }
 
     s_position_kick_until[motor_idx] = 0;
-    if (!s_position_angle_engaged[motor_idx]) engage_angle_owned(motor_idx);
-    motor->target = s_position_target_raw_rad[motor_idx];
+    if (!s_position_angle_engaged[motor_idx]) engage_position_owned(motor_idx);
+
+    float dt = (now - s_position_update_at[motor_idx]) * 1e-6f;
+    if (dt <= 0.0f || dt > 0.02f) dt = 0.001f;
+    s_position_update_at[motor_idx] = now;
+
+    float target_velocity = POSITION_ANGLE_TO_VEL * position_error;
+    if (target_velocity > POSITION_VELOCITY_LIMIT) {
+        target_velocity = POSITION_VELOCITY_LIMIT;
+    } else if (target_velocity < -POSITION_VELOCITY_LIMIT) {
+        target_velocity = -POSITION_VELOCITY_LIMIT;
+    }
+    float velocity_error = target_velocity - velocity;
+
+    float proportional = POSITION_VELOCITY_KP * velocity_error;
+    float integral_before = s_position_integral_v[motor_idx];
+    float integral_candidate = integral_before +
+                               POSITION_VELOCITY_KI * velocity_error * dt;
+    if (integral_candidate > POSITION_INTEGRAL_LIMIT_V) {
+        integral_candidate = POSITION_INTEGRAL_LIMIT_V;
+    } else if (integral_candidate < -POSITION_INTEGRAL_LIMIT_V) {
+        integral_candidate = -POSITION_INTEGRAL_LIMIT_V;
+    }
+
+    /* Integrate only when the amplitude limit is not saturated, or while
+     * unwinding. Slew saturation is handled below before committing it. */
+    float candidate = proportional + integral_candidate;
+    if (fabsf(candidate) <= POSITION_OUTPUT_LIMIT_V ||
+        (candidate > POSITION_OUTPUT_LIMIT_V && velocity_error < 0.0f) ||
+        (candidate < -POSITION_OUTPUT_LIMIT_V && velocity_error > 0.0f)) {
+        s_position_integral_v[motor_idx] = integral_candidate;
+    }
+
+    float requested = proportional + s_position_integral_v[motor_idx];
+    if (requested > POSITION_OUTPUT_LIMIT_V) requested = POSITION_OUTPUT_LIMIT_V;
+    if (requested < -POSITION_OUTPUT_LIMIT_V) requested = -POSITION_OUTPUT_LIMIT_V;
+
+    float previous = s_position_output_v[motor_idx];
+    bool braking = fabsf(velocity) > 0.05f && requested * velocity < 0.0f;
+    bool reducing = previous * requested > 0.0f &&
+                    fabsf(requested) <= fabsf(previous);
+    if (!braking && !reducing && fabsf(requested) > 0.001f) {
+        float max_step = POSITION_OUTPUT_RAMP_UP_V_S * dt;
+        float output_delta = requested - previous;
+        if (output_delta > max_step) output_delta = max_step;
+        if (output_delta < -max_step) output_delta = -max_step;
+        s_position_output_v[motor_idx] = previous + output_delta;
+    } else {
+        /* Reducing torque or opposing actual rotor motion is braking. */
+        s_position_output_v[motor_idx] = requested;
+    }
+
+    bool slew_limited = fabsf(s_position_output_v[motor_idx] - requested) >
+                        0.001f;
+    if (slew_limited && !braking) {
+        /* Do not accumulate integral while acceleration is ramp-limited. */
+        s_position_integral_v[motor_idx] = integral_before;
+    }
+
+    bool excessive_speed = fabsf(velocity) >= POSITION_OVERSPEED_RAD_S;
+    bool driving_motion = s_position_output_v[motor_idx] * velocity >
+                          POSITION_ACCEL_PRODUCT_MIN;
+    if (excessive_speed && driving_motion) {
+        if (s_position_overspeed_since[motor_idx] == 0) {
+            s_position_overspeed_since[motor_idx] = now;
+        } else if ((now - s_position_overspeed_since[motor_idx]) >=
+                   POSITION_OVERSPEED_CONFIRM_US) {
+            TaskHandle_t notify_task = s_position_notify_task[motor_idx];
+            bool was_snap = s_position_source[motor_idx] == POSITION_SOURCE_SNAP;
+            if (was_snap) {
+                s_snap_completed_ok[motor_idx].store(
+                    false, std::memory_order_release);
+            }
+            float last_output = s_position_output_v[motor_idx];
+            float last_integral = s_position_integral_v[motor_idx];
+            s_position_output_v[motor_idx] = 0.0f;
+            s_position_integral_v[motor_idx] = 0.0f;
+            configure_torque_owned(motor_idx, 0.0f);
+            motor->disable();  /* immediately forces all PWM phases to zero */
+            motor_control_latch_fault();
+            clear_position_owned(motor_idx);
+            if (notify_task) xTaskNotifyGive(notify_task);
+            ESP_LOGE(TAG,
+                     "Motor %u accelerating overspeed: err=%+.2f deg vel=%+.2f rad/s cmd=%+.2f V int=%+.2f V sign=%+d",
+                     motor_idx,
+                     (double)(position_error * 180.0f / (float)M_PI),
+                     (double)velocity,
+                     (double)last_output,
+                     (double)last_integral,
+                     MOTOR_TORQUE_SIGN[motor_idx]);
+            return true;
+        }
+    } else {
+        /* Counter-torque is already braking, so allow the transient speed
+         * to decay instead of turning a successful brake into an E-stop. */
+        s_position_overspeed_since[motor_idx] = 0;
+    }
+
+    motor->target = motor_control_apply_polarity(
+        motor_idx, s_position_output_v[motor_idx]);
     motor->move();
     return true;
 }
@@ -614,6 +909,7 @@ bool motor_control_snap_to_zero_wait(uint8_t mask)
         motor_command_t command = {};
         command.type = MOTOR_CMD_SNAP_ZERO;
         command.notify_task = caller;
+        s_snap_completed_ok[i].store(false, std::memory_order_release);
         if (motor_control_system_faulted() ||
             xQueueSend(s_command_queue[i], &command,
                        pdMS_TO_TICKS(100)) != pdTRUE) {
@@ -623,8 +919,16 @@ bool motor_control_snap_to_zero_wait(uint8_t mask)
         command_count++;
     }
 
-    for (int i = 0; i < command_count; i++) {
-        if (ulTaskNotifyTake(pdFALSE, pdMS_TO_TICKS(2000)) == 0) {
+    int completion_count = 0;
+    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(6000);
+    while (completion_count < command_count) {
+        if (motor_control_system_faulted()) {
+            ESP_LOGE(TAG, "Zero snap aborted by motor fault");
+            return false;
+        }
+        completion_count += (int)ulTaskNotifyTake(
+            pdTRUE, pdMS_TO_TICKS(50));
+        if ((int32_t)(xTaskGetTickCount() - deadline) >= 0) {
             ESP_LOGE(TAG, "Zero snap completion timeout");
             return false;
         }
@@ -632,14 +936,29 @@ bool motor_control_snap_to_zero_wait(uint8_t mask)
 
     for (int i = 0; i < 2; i++) {
         if (!(mask & (1 << i))) continue;
+        if (!s_snap_completed_ok[i].load(std::memory_order_acquire)) {
+            ESP_LOGE(TAG, "Motor %d zero snap did not settle", i);
+            return false;
+        }
         float angle = motor_control_get_angle_deg((uint8_t)i);
+        float velocity = motor_control_get_velocity_rad_s((uint8_t)i);
         float zero_error = angle > 180.0f ? 360.0f - angle : angle;
-        if (zero_error > 5.0f) {
-            ESP_LOGE(TAG, "Motor %d zero snap missed target by %.2f deg",
-                     i, (double)zero_error);
+        if (zero_error > 3.0f || fabsf(velocity) > SNAP_VELOCITY_TOL_RAD_S) {
+            ESP_LOGE(TAG,
+                     "Motor %d zero handoff invalid: err=%.2f deg vel=%.2f rad/s",
+                     i, (double)zero_error, (double)velocity);
             return false;
         }
     }
+
+    for (int i = 0; i < 2; i++) {
+        if (mask & (1 << i)) {
+            s_snap_group_validated[i].store(true,
+                                             std::memory_order_release);
+        }
+    }
+
+    ESP_LOGI(TAG, "Zero group validated; holding until mode handoff");
     return true;
 }
 
@@ -727,6 +1046,16 @@ void motor_control_calibrate_zero(void)
         motor_control_snap_to_zero_wait(0x03);
     if (!restore_ok) {
         ESP_LOGE(TAG, "Calibration committed but zero restore failed");
+        motor_control_latch_fault();
+        return;
+    }
+    motor_command_t release = {};
+    release.type = MOTOR_CMD_CLEAR_POSITION;
+    if (xQueueSend(s_command_queue[0], &release,
+                   pdMS_TO_TICKS(100)) != pdTRUE ||
+        xQueueSend(s_command_queue[1], &release,
+                   pdMS_TO_TICKS(100)) != pdTRUE) {
+        ESP_LOGE(TAG, "Calibration zero-hold release failed");
         motor_control_latch_fault();
         return;
     }
