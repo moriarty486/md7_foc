@@ -87,9 +87,8 @@ typedef enum {
 #define POSITION_INTEGRAL_LIMIT_V   0.25f
 #define POSITION_OUTPUT_LIMIT_V     1.40f
 #define POSITION_OUTPUT_RAMP_UP_V_S 50.00f
-#define POSITION_OVERSPEED_RAD_S    8.00f
-#define POSITION_OVERSPEED_CONFIRM_US 50000LL
-#define POSITION_ACCEL_PRODUCT_MIN   0.02f
+#define POSITION_SPRING_KP_V_RAD 1.80f
+#define POSITION_SPRING_DAMPING_V_RAD_S 0.05f
 
 /* FOC alignment makes voltage.q follow direction-corrected shaft coordinates.
  * Both motors use this convention; the prior stable detent implementation and
@@ -130,7 +129,6 @@ static std::atomic<bool> s_snap_group_validated[2] = { false, false };
 static float s_position_integral_v[2] = { 0.0f, 0.0f };
 static float s_position_output_v[2] = { 0.0f, 0.0f };
 static int64_t s_position_update_at[2] = { 0, 0 };
-static int64_t s_position_overspeed_since[2] = { 0, 0 };
 static int64_t s_position_release_at[2] = { 0, 0 };
 static TaskHandle_t s_position_notify_task[2] = { NULL, NULL };
 static int64_t s_position_kick_until[2] = { 0, 0 };
@@ -404,7 +402,6 @@ static void clear_position_owned(uint8_t motor_idx)
     s_position_integral_v[motor_idx] = 0.0f;
     s_position_output_v[motor_idx] = 0.0f;
     s_position_update_at[motor_idx] = 0;
-    s_position_overspeed_since[motor_idx] = 0;
     s_position_release_at[motor_idx] = 0;
     s_position_notify_task[motor_idx] = NULL;
     s_position_kick_until[motor_idx] = 0;
@@ -443,7 +440,6 @@ static void arm_position_raw_owned(uint8_t motor_idx, float target_raw,
     s_position_integral_v[motor_idx] = 0.0f;
     s_position_output_v[motor_idx] = previous_output;
     s_position_update_at[motor_idx] = now;
-    s_position_overspeed_since[motor_idx] = 0;
     if (source == POSITION_SOURCE_SNAP) {
         s_snap_completed_ok[motor_idx].store(false, std::memory_order_release);
         s_snap_settle_notified[motor_idx] = false;
@@ -802,34 +798,43 @@ bool motor_control_run_position(uint8_t motor_idx)
     if (dt <= 0.0f || dt > 0.02f) dt = 0.001f;
     s_position_update_at[motor_idx] = now;
 
-    float target_velocity = POSITION_ANGLE_TO_VEL * position_error;
-    if (target_velocity > POSITION_VELOCITY_LIMIT) {
-        target_velocity = POSITION_VELOCITY_LIMIT;
-    } else if (target_velocity < -POSITION_VELOCITY_LIMIT) {
-        target_velocity = -POSITION_VELOCITY_LIMIT;
-    }
-    float velocity_error = target_velocity - velocity;
-
-    float proportional = POSITION_VELOCITY_KP * velocity_error;
+    bool tracking = s_position_source[motor_idx] == POSITION_SOURCE_TRACK;
+    bool spring_position = tracking ||
+        s_position_source[motor_idx] == POSITION_SOURCE_SNAP;
     float integral_before = s_position_integral_v[motor_idx];
-    float integral_candidate = integral_before +
-                               POSITION_VELOCITY_KI * velocity_error * dt;
-    if (integral_candidate > POSITION_INTEGRAL_LIMIT_V) {
-        integral_candidate = POSITION_INTEGRAL_LIMIT_V;
-    } else if (integral_candidate < -POSITION_INTEGRAL_LIMIT_V) {
-        integral_candidate = -POSITION_INTEGRAL_LIMIT_V;
-    }
+    float requested;
+    if (spring_position) {
+        /* Known-good position law from 253ba1c: direct position spring
+         * plus light velocity damping, with no velocity PI or integrator.
+         * The reference used this for both SET_ANGLE and zero snap. */
+        s_position_integral_v[motor_idx] = 0.0f;
+        requested = POSITION_SPRING_KP_V_RAD * position_error -
+                    POSITION_SPRING_DAMPING_V_RAD_S * velocity;
+    } else {
+        float target_velocity = POSITION_ANGLE_TO_VEL * position_error;
+        if (target_velocity > POSITION_VELOCITY_LIMIT) {
+            target_velocity = POSITION_VELOCITY_LIMIT;
+        } else if (target_velocity < -POSITION_VELOCITY_LIMIT) {
+            target_velocity = -POSITION_VELOCITY_LIMIT;
+        }
+        float velocity_error = target_velocity - velocity;
+        float proportional = POSITION_VELOCITY_KP * velocity_error;
+        float integral_candidate = integral_before +
+                                   POSITION_VELOCITY_KI * velocity_error * dt;
+        if (integral_candidate > POSITION_INTEGRAL_LIMIT_V) {
+            integral_candidate = POSITION_INTEGRAL_LIMIT_V;
+        } else if (integral_candidate < -POSITION_INTEGRAL_LIMIT_V) {
+            integral_candidate = -POSITION_INTEGRAL_LIMIT_V;
+        }
 
-    /* Integrate only when the amplitude limit is not saturated, or while
-     * unwinding. Slew saturation is handled below before committing it. */
-    float candidate = proportional + integral_candidate;
-    if (fabsf(candidate) <= POSITION_OUTPUT_LIMIT_V ||
-        (candidate > POSITION_OUTPUT_LIMIT_V && velocity_error < 0.0f) ||
-        (candidate < -POSITION_OUTPUT_LIMIT_V && velocity_error > 0.0f)) {
-        s_position_integral_v[motor_idx] = integral_candidate;
+        float candidate = proportional + integral_candidate;
+        if (fabsf(candidate) <= POSITION_OUTPUT_LIMIT_V ||
+            (candidate > POSITION_OUTPUT_LIMIT_V && velocity_error < 0.0f) ||
+            (candidate < -POSITION_OUTPUT_LIMIT_V && velocity_error > 0.0f)) {
+            s_position_integral_v[motor_idx] = integral_candidate;
+        }
+        requested = proportional + s_position_integral_v[motor_idx];
     }
-
-    float requested = proportional + s_position_integral_v[motor_idx];
     if (requested > POSITION_OUTPUT_LIMIT_V) requested = POSITION_OUTPUT_LIMIT_V;
     if (requested < -POSITION_OUTPUT_LIMIT_V) requested = -POSITION_OUTPUT_LIMIT_V;
 
@@ -837,7 +842,8 @@ bool motor_control_run_position(uint8_t motor_idx)
     bool braking = fabsf(velocity) > 0.05f && requested * velocity < 0.0f;
     bool reducing = previous * requested > 0.0f &&
                     fabsf(requested) <= fabsf(previous);
-    if (!braking && !reducing && fabsf(requested) > 0.001f) {
+    if (tracking ||
+        (!braking && !reducing && fabsf(requested) > 0.001f)) {
         float max_step = POSITION_OUTPUT_RAMP_UP_V_S * dt;
         float output_delta = requested - previous;
         if (output_delta > max_step) output_delta = max_step;
@@ -850,48 +856,9 @@ bool motor_control_run_position(uint8_t motor_idx)
 
     bool slew_limited = fabsf(s_position_output_v[motor_idx] - requested) >
                         0.001f;
-    if (slew_limited && !braking) {
+    if (slew_limited && (tracking || !braking)) {
         /* Do not accumulate integral while acceleration is ramp-limited. */
         s_position_integral_v[motor_idx] = integral_before;
-    }
-
-    bool excessive_speed = fabsf(velocity) >= POSITION_OVERSPEED_RAD_S;
-    bool driving_motion = s_position_output_v[motor_idx] * velocity >
-                          POSITION_ACCEL_PRODUCT_MIN;
-    if (excessive_speed && driving_motion) {
-        if (s_position_overspeed_since[motor_idx] == 0) {
-            s_position_overspeed_since[motor_idx] = now;
-        } else if ((now - s_position_overspeed_since[motor_idx]) >=
-                   POSITION_OVERSPEED_CONFIRM_US) {
-            TaskHandle_t notify_task = s_position_notify_task[motor_idx];
-            bool was_snap = s_position_source[motor_idx] == POSITION_SOURCE_SNAP;
-            if (was_snap) {
-                s_snap_completed_ok[motor_idx].store(
-                    false, std::memory_order_release);
-            }
-            float last_output = s_position_output_v[motor_idx];
-            float last_integral = s_position_integral_v[motor_idx];
-            s_position_output_v[motor_idx] = 0.0f;
-            s_position_integral_v[motor_idx] = 0.0f;
-            configure_torque_owned(motor_idx, 0.0f);
-            motor->disable();  /* immediately forces all PWM phases to zero */
-            motor_control_latch_fault();
-            clear_position_owned(motor_idx);
-            if (notify_task) xTaskNotifyGive(notify_task);
-            ESP_LOGE(TAG,
-                     "Motor %u accelerating overspeed: err=%+.2f deg vel=%+.2f rad/s cmd=%+.2f V int=%+.2f V sign=%+d",
-                     motor_idx,
-                     (double)(position_error * 180.0f / (float)M_PI),
-                     (double)velocity,
-                     (double)last_output,
-                     (double)last_integral,
-                     MOTOR_TORQUE_SIGN[motor_idx]);
-            return true;
-        }
-    } else {
-        /* Counter-torque is already braking, so allow the transient speed
-         * to decay instead of turning a successful brake into an E-stop. */
-        s_position_overspeed_since[motor_idx] = 0;
     }
 
     motor->target = motor_control_apply_polarity(
