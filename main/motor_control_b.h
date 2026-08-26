@@ -88,8 +88,10 @@ float motor_control_get_angle_deg(uint8_t motor_idx);
 /** Read both motor angles in degrees. */
 void motor_control_get_both_angles_deg(float *m0_deg, float *m1_deg);
 
-/** Read the latest owner-published direction-corrected velocity. */
-float motor_control_get_velocity_rad_s(uint8_t motor_idx);
+/** Read a coherent owner-published angle/velocity snapshot. */
+bool motor_control_get_motion_snapshot(uint8_t motor_idx,
+                                       float *angle_deg,
+                                       float *velocity_rad_s);
 
 /** Emergency stop: zero torque on both motors. */
 void motor_control_estop(void);

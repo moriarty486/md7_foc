@@ -72,7 +72,9 @@ typedef enum {
 #define SNAP_TIMEOUT_US          5000000LL
 #define SNAP_SETTLE_US            200000LL
 #define SNAP_ANGLE_TOL_RAD       (2.0f * (float)M_PI / 180.0f)
-#define SNAP_VELOCITY_TOL_RAD_S   0.25f
+#define SNAP_ANGLE_EXIT_RAD      (3.0f * (float)M_PI / 180.0f)
+#define SNAP_VELOCITY_ENTER_RAD_S 0.50f
+#define SNAP_VELOCITY_EXIT_RAD_S  0.75f
 
 /* GB2205 + aluminum-disc outer position loop. SimpleFOC still owns FOC
  * commutation; this bounded voltage-torque controller replaces the port's
@@ -104,6 +106,7 @@ static std::atomic<uint8_t> s_mode[2] = {
 static std::atomic<uint16_t> s_detents[2] = { 5, 5 };
 static std::atomic<float> s_angle_deg[2] = { 0.0f, 0.0f };
 static std::atomic<float> s_velocity_rad_s[2] = { 0.0f, 0.0f };
+static std::atomic<uint32_t> s_motion_sequence[2] = { 0, 0 };
 static std::atomic<float> s_calibration_candidate[2] = { 0.0f, 0.0f };
 static std::atomic<float> s_calibration_commit_offset[2] = { 0.0f, 0.0f };
 static std::atomic<uint32_t> s_calibration_commit_generation{0};
@@ -331,15 +334,34 @@ void motor_control_publish_angle(uint8_t motor_idx, float raw_angle_rad)
                 180.0f / (float)M_PI;
     deg = fmodf(deg, 360.0f);
     if (deg < 0.0f) deg += 360.0f;
-    s_angle_deg[motor_idx].store(deg, std::memory_order_release);
+    s_motion_sequence[motor_idx].fetch_add(1, std::memory_order_acq_rel);
+    s_angle_deg[motor_idx].store(deg, std::memory_order_relaxed);
     s_velocity_rad_s[motor_idx].store(
-        motor_for(motor_idx)->shaft_velocity, std::memory_order_release);
+        motor_for(motor_idx)->shaft_velocity, std::memory_order_relaxed);
+    s_motion_sequence[motor_idx].fetch_add(1, std::memory_order_release);
 }
 
-float motor_control_get_velocity_rad_s(uint8_t motor_idx)
+bool motor_control_get_motion_snapshot(uint8_t motor_idx,
+                                       float *angle_deg,
+                                       float *velocity_rad_s)
 {
-    if (motor_idx > 1) return 0.0f;
-    return s_velocity_rad_s[motor_idx].load(std::memory_order_acquire);
+    if (motor_idx > 1) return false;
+
+    for (;;) {
+        uint32_t before = s_motion_sequence[motor_idx].load(
+            std::memory_order_acquire);
+        if (before & 1U) continue;
+        float angle = s_angle_deg[motor_idx].load(std::memory_order_relaxed);
+        float velocity = s_velocity_rad_s[motor_idx].load(
+            std::memory_order_relaxed);
+        uint32_t after = s_motion_sequence[motor_idx].load(
+            std::memory_order_acquire);
+        if (before != after) continue;
+        if (!isfinite(angle) || !isfinite(velocity)) return false;
+        if (angle_deg) *angle_deg = angle;
+        if (velocity_rad_s) *velocity_rad_s = velocity;
+        return true;
+    }
 }
 
 static float wrap_2pi(float angle)
@@ -675,12 +697,17 @@ bool motor_control_run_position(uint8_t motor_idx)
     float velocity = motor->shaft_velocity;
 
     if (s_position_source[motor_idx] == POSITION_SOURCE_SNAP) {
-        bool settled = fabsf(position_error) <= SNAP_ANGLE_TOL_RAD &&
-                       fabsf(velocity) <= SNAP_VELOCITY_TOL_RAD_S;
-        if (settled) {
-            if (s_position_settle_since[motor_idx] == 0) {
+        float abs_error = fabsf(position_error);
+        float abs_velocity = fabsf(velocity);
+        bool can_enter_settle = abs_error <= SNAP_ANGLE_TOL_RAD &&
+                                abs_velocity <= SNAP_VELOCITY_ENTER_RAD_S;
+        bool remains_settled = abs_error <= SNAP_ANGLE_EXIT_RAD &&
+                               abs_velocity <= SNAP_VELOCITY_EXIT_RAD_S;
+        if (s_position_settle_since[motor_idx] == 0) {
+            if (can_enter_settle) {
                 s_position_settle_since[motor_idx] = now;
             }
+        } else if (remains_settled) {
             if (!s_snap_settle_notified[motor_idx] &&
                 (now - s_position_settle_since[motor_idx]) >= SNAP_SETTLE_US) {
                 TaskHandle_t notify_task = s_position_notify_task[motor_idx];
@@ -713,6 +740,27 @@ bool motor_control_run_position(uint8_t motor_idx)
         if (s_position_timeout_at[motor_idx] != 0 &&
             now >= s_position_timeout_at[motor_idx]) {
             TaskHandle_t notify_task = s_position_notify_task[motor_idx];
+            if (remains_settled) {
+                s_snap_completed_ok[motor_idx].store(
+                    true, std::memory_order_release);
+                s_snap_settle_notified[motor_idx] = true;
+                s_position_timeout_at[motor_idx] = 0;
+                motor_control_publish_angle(motor_idx, motor->shaft_angle);
+                ESP_LOGW(TAG,
+                         "Motor %u zero accepted at timeout: err=%.2f deg vel=%.2f rad/s",
+                         motor_idx,
+                         (double)(abs_error * 180.0f / (float)M_PI),
+                         (double)abs_velocity);
+                if (notify_task) {
+                    s_position_notify_task[motor_idx] = NULL;
+                    xTaskNotifyGive(notify_task);
+                } else {
+                    apply_mode_owned(motor_idx,
+                                     motor_control_get_mode(motor_idx));
+                    if (!s_position_active[motor_idx]) return false;
+                }
+                return true;
+            }
             s_snap_completed_ok[motor_idx].store(false,
                                                   std::memory_order_release);
             motor_control_publish_angle(motor_idx, motor->shaft_angle);
@@ -940,10 +988,14 @@ bool motor_control_snap_to_zero_wait(uint8_t mask)
             ESP_LOGE(TAG, "Motor %d zero snap did not settle", i);
             return false;
         }
-        float angle = motor_control_get_angle_deg((uint8_t)i);
-        float velocity = motor_control_get_velocity_rad_s((uint8_t)i);
+        float angle = 0.0f;
+        float velocity = 0.0f;
+        if (!motor_control_get_motion_snapshot((uint8_t)i, &angle, &velocity)) {
+            ESP_LOGE(TAG, "Motor %d invalid zero-handoff snapshot", i);
+            return false;
+        }
         float zero_error = angle > 180.0f ? 360.0f - angle : angle;
-        if (zero_error > 3.0f || fabsf(velocity) > SNAP_VELOCITY_TOL_RAD_S) {
+        if (zero_error > 3.0f || fabsf(velocity) > SNAP_VELOCITY_EXIT_RAD_S) {
             ESP_LOGE(TAG,
                      "Motor %d zero handoff invalid: err=%.2f deg vel=%.2f rad/s",
                      i, (double)zero_error, (double)velocity);
