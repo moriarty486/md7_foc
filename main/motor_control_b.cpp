@@ -80,14 +80,14 @@ typedef enum {
  * commutation; this bounded voltage-torque controller replaces the port's
  * runaway angle/velocity cascade. The sign matches the hardware-proven
  * detent spring: positive torque increases direction-corrected shaft_angle. */
-#define POSITION_ANGLE_TO_VEL       2.00f
-#define POSITION_VELOCITY_LIMIT     1.50f
+#define POSITION_ANGLE_TO_VEL       8.00f
+#define POSITION_VELOCITY_LIMIT     5.00f
 #define POSITION_VELOCITY_KP        0.45f
 #define POSITION_VELOCITY_KI        0.80f
 #define POSITION_INTEGRAL_LIMIT_V   0.25f
-#define POSITION_OUTPUT_LIMIT_V     0.80f
-#define POSITION_OUTPUT_RAMP_UP_V_S 20.00f
-#define POSITION_OVERSPEED_RAD_S    3.00f
+#define POSITION_OUTPUT_LIMIT_V     1.40f
+#define POSITION_OUTPUT_RAMP_UP_V_S 50.00f
+#define POSITION_OVERSPEED_RAD_S    8.00f
 #define POSITION_OVERSPEED_CONFIRM_US 50000LL
 #define POSITION_ACCEL_PRODUCT_MIN   0.02f
 

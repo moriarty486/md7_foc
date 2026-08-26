@@ -49,6 +49,12 @@ static const char *TAG = "FOC";
 #define DETENT_OUTPUT_MAX_V     1.50f  /* leaves voltage headroom for haptic pulses */
 #define DETENT_SADDLE_START     0.50f  /* taper over outer half of each cell */
 #define KNOB_DAMPING            0.05f  /* V/(rad/s) */
+#define FINE_101_GAIN_V_RAD     2.45f  /* same stiffness as stable 7-detent mode */
+#define FINE_101_HYSTERESIS     0.20f  /* fraction of one detent step */
+#define FINE_101_CLICK_V        1.20f
+#define COARSE_CLICK_V          0.90f
+#define COARSE_CLICK_US         8000LL
+#define COARSE_CLICK_MIN_VEL    0.12f
 
 #define POSITION_VELOCITY_FILTER  0.010f  /* stable damping above SSI noise */
 
@@ -70,23 +76,71 @@ static float s_sensor_offset[2] = {0.0f, 0.0f};
  *
  *  Returns total torque in V.                                          */
 static float compute_detent_torque(float a, float velocity, int detents,
+                                   uint8_t motor_idx,
                                    int *region_raw, float *centre)
 {
     if (detents < 1) return 0.0f;
+    if (motor_idx > 1) motor_idx = 1;
 
     a = fmodf(a, 2.0f * (float)M_PI);
     if (a >= (float)M_PI) a -= 2.0f * (float)M_PI;
     if (a < -(float)M_PI) a += 2.0f * (float)M_PI;
 
     float step_rad = (2.0f * (float)M_PI) / (float)detents;
-    int raw = (int)roundf(a / step_rad);
     int half = detents / 2;
-    if ((detents & 1) != 0) {
-        while (raw < -half) raw += detents;
-        while (raw >  half) raw -= detents;
-    } else {
-        while (raw < -half) raw += detents;
-        while (raw >= half) raw -= detents;
+    auto wrap_region = [detents, half](int region) {
+        if ((detents & 1) != 0) {
+            while (region < -half) region += detents;
+            while (region >  half) region -= detents;
+        } else {
+            while (region < -half) region += detents;
+            while (region >= half) region -= detents;
+        }
+        return region;
+    };
+    int nearest_raw = wrap_region((int)roundf(a / step_rad));
+    static int active_region[2] = { 0, 0 };
+    static int active_detents[2] = { 0, 0 };
+    static int64_t click_until_us[2] = { 0, 0 };
+    static float click_voltage[2] = { 0.0f, 0.0f };
+    int64_t now_us = esp_timer_get_time();
+
+    if (active_detents[motor_idx] != detents) {
+        active_detents[motor_idx] = detents;
+        active_region[motor_idx] = nearest_raw;
+        click_until_us[motor_idx] = 0;
+    }
+
+    int raw = nearest_raw;
+    if (detents == 101) {
+        int previous_region = active_region[motor_idx];
+        raw = previous_region;
+        float active_diff = a - (float)raw * step_rad;
+        while (active_diff >  (float)M_PI) active_diff -= 2.0f * (float)M_PI;
+        while (active_diff < -(float)M_PI) active_diff += 2.0f * (float)M_PI;
+        float threshold = (0.5f + FINE_101_HYSTERESIS) * step_rad;
+        while (active_diff > threshold) {
+            raw = wrap_region(raw + 1);
+            active_diff -= step_rad;
+        }
+        while (active_diff < -threshold) {
+            raw = wrap_region(raw - 1);
+            active_diff += step_rad;
+        }
+        active_region[motor_idx] = raw;
+        if (raw != previous_region &&
+            fabsf(velocity) >= COARSE_CLICK_MIN_VEL) {
+            click_voltage[motor_idx] = velocity > 0.0f
+                ? -FINE_101_CLICK_V : FINE_101_CLICK_V;
+            click_until_us[motor_idx] = now_us + COARSE_CLICK_US;
+        }
+    } else if (raw != active_region[motor_idx]) {
+        active_region[motor_idx] = raw;
+        if (detents <= 24 && fabsf(velocity) >= COARSE_CLICK_MIN_VEL) {
+            click_voltage[motor_idx] = velocity > 0.0f
+                ? -COARSE_CLICK_V : COARSE_CLICK_V;
+            click_until_us[motor_idx] = now_us + COARSE_CLICK_US;
+        }
     }
 
     float nominal_center = (float)raw * step_rad;
@@ -97,16 +151,17 @@ static float compute_detent_torque(float a, float velocity, int detents,
     if (region_raw) *region_raw = raw;
     if (centre)     *centre      = region_center;
 
-    float gain = DETENT_PEAK_V / (0.5f * step_rad);
+    bool fine_101 = detents == 101;
+    float gain = fine_101
+        ? FINE_101_GAIN_V_RAD
+        : DETENT_PEAK_V / (0.5f * step_rad);
     if (gain > DETENT_GAIN_MAX) gain = DETENT_GAIN_MAX;
-    float spring_torque = -gain * error;
 
-    /* A raw nearest-centre spring flips sign at the midpoint. Taper its
-     * positional force to zero before that midpoint, so crossing into the
-     * adjacent well is continuous and cannot kick a fine-detent control. */
     float half_step = 0.5f * step_rad;
     float saddle_start = DETENT_SADDLE_START * half_step;
     float abs_error = fabsf(error);
+    float spring_torque = -gain * error;
+
     if (abs_error > saddle_start) {
         float phase = (abs_error - saddle_start) /
                       (half_step - saddle_start);
@@ -116,6 +171,10 @@ static float compute_detent_torque(float a, float velocity, int detents,
     }
 
     float torque = spring_torque - KNOB_DAMPING * velocity;
+    if ((detents <= 24 || detents == 101) &&
+        now_us < click_until_us[motor_idx]) {
+        torque += click_voltage[motor_idx];
+    }
     if (torque >  DETENT_OUTPUT_MAX_V) torque =  DETENT_OUTPUT_MAX_V;
     if (torque < -DETENT_OUTPUT_MAX_V) torque = -DETENT_OUTPUT_MAX_V;
     return torque;
@@ -133,7 +192,7 @@ static int stable_notch_index(float angle_deg, int detents,
         return *previous;
     }
 
-    float margin = step * 0.08f;
+    float margin = step * (detents == 101 ? FINE_101_HYSTERESIS : 0.08f);
     if (margin > 2.0f) margin = 2.0f;
     for (;;) {
         float centre = (float)(*previous) * step;
@@ -247,9 +306,8 @@ static void motor0_knob_task(void *arg)
         int raw;
         float region_center;
         uint16_t m0_detents = motor_control_get_detents(0);
-        float detent_torque = compute_detent_torque(a, velocity,
-                        (int)m0_detents,
-                                    &raw, &region_center);
+        float detent_torque = compute_detent_torque(
+            a, velocity, (int)m0_detents, 0, &raw, &region_center);
         float step_rad = (2.0f * (float)M_PI) /
                  (float)m0_detents;
 
@@ -485,7 +543,8 @@ static void motor1_disc_task(void *arg)
             if (a < -(float)M_PI) a += 2.0f * (float)M_PI;
 
                 torque = compute_detent_torque(
-                    a, velocity, (int)motor_control_get_detents(1), NULL, NULL);
+                    a, velocity, (int)motor_control_get_detents(1), 1,
+                    NULL, NULL);
             } else if (mode == MOTOR_MODE_END_STOP) {
                 float velocity = motor1.shaft_velocity;
                 torque = fabsf(velocity) < DISC_DEADBAND
