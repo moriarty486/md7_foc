@@ -52,6 +52,11 @@ static const char *TAG = "FOC";
 #define FINE_101_GAIN_V_RAD     2.45f  /* same stiffness as stable 7-detent mode */
 #define FINE_101_HYSTERESIS     0.20f  /* fraction of one detent step */
 #define FINE_101_CLICK_V        1.20f
+#define FINE_360_GAIN_V_RAD     3.20f  /* firmer direct spring without high-gain wobble */
+#define FINE_360_HYSTERESIS     0.20f  /* fraction of one detent step */
+#define FINE_360_REVERSE_HYSTERESIS 0.70f
+#define FINE_360_CLICK_V        0.60f
+#define FINE_360_CLICK_US       3000LL
 #define COARSE_CLICK_V          0.90f
 #define COARSE_CLICK_US         8000LL
 #define COARSE_CLICK_MIN_VEL    0.12f
@@ -101,6 +106,7 @@ static float compute_detent_torque(float a, float velocity, int detents,
     int nearest_raw = wrap_region((int)roundf(a / step_rad));
     static int active_region[2] = { 0, 0 };
     static int active_detents[2] = { 0, 0 };
+    static int8_t active_direction[2] = { 0, 0 };
     static int64_t click_until_us[2] = { 0, 0 };
     static float click_voltage[2] = { 0.0f, 0.0f };
     int64_t now_us = esp_timer_get_time();
@@ -108,31 +114,46 @@ static float compute_detent_torque(float a, float velocity, int detents,
     if (active_detents[motor_idx] != detents) {
         active_detents[motor_idx] = detents;
         active_region[motor_idx] = nearest_raw;
+        active_direction[motor_idx] = 0;
         click_until_us[motor_idx] = 0;
     }
 
     int raw = nearest_raw;
-    if (detents == 101) {
+    bool fine_detents = detents == 101 || detents == 360;
+    if (fine_detents) {
         int previous_region = active_region[motor_idx];
         raw = previous_region;
         float active_diff = a - (float)raw * step_rad;
         while (active_diff >  (float)M_PI) active_diff -= 2.0f * (float)M_PI;
         while (active_diff < -(float)M_PI) active_diff += 2.0f * (float)M_PI;
-        float threshold = (0.5f + FINE_101_HYSTERESIS) * step_rad;
-        while (active_diff > threshold) {
+        float hysteresis = detents == 101
+            ? FINE_101_HYSTERESIS : FINE_360_HYSTERESIS;
+        float forward_threshold = (0.5f +
+            (detents == 360 && active_direction[motor_idx] < 0
+                ? FINE_360_REVERSE_HYSTERESIS : hysteresis)) * step_rad;
+        float backward_threshold = (0.5f +
+            (detents == 360 && active_direction[motor_idx] > 0
+                ? FINE_360_REVERSE_HYSTERESIS : hysteresis)) * step_rad;
+        while (active_diff > forward_threshold) {
             raw = wrap_region(raw + 1);
             active_diff -= step_rad;
+            active_direction[motor_idx] = 1;
+            forward_threshold = (0.5f + hysteresis) * step_rad;
         }
-        while (active_diff < -threshold) {
+        while (active_diff < -backward_threshold) {
             raw = wrap_region(raw - 1);
             active_diff += step_rad;
+            active_direction[motor_idx] = -1;
+            backward_threshold = (0.5f + hysteresis) * step_rad;
         }
         active_region[motor_idx] = raw;
         if (raw != previous_region &&
             fabsf(velocity) >= COARSE_CLICK_MIN_VEL) {
-            click_voltage[motor_idx] = velocity > 0.0f
-                ? -FINE_101_CLICK_V : FINE_101_CLICK_V;
-            click_until_us[motor_idx] = now_us + COARSE_CLICK_US;
+            float click_v = detents == 101
+                ? FINE_101_CLICK_V : FINE_360_CLICK_V;
+            click_voltage[motor_idx] = velocity > 0.0f ? -click_v : click_v;
+            click_until_us[motor_idx] = now_us +
+                (detents == 101 ? COARSE_CLICK_US : FINE_360_CLICK_US);
         }
     } else if (raw != active_region[motor_idx]) {
         active_region[motor_idx] = raw;
@@ -151,9 +172,8 @@ static float compute_detent_torque(float a, float velocity, int detents,
     if (region_raw) *region_raw = raw;
     if (centre)     *centre      = region_center;
 
-    bool fine_101 = detents == 101;
-    float gain = fine_101
-        ? FINE_101_GAIN_V_RAD
+    float gain = fine_detents
+        ? (detents == 101 ? FINE_101_GAIN_V_RAD : FINE_360_GAIN_V_RAD)
         : DETENT_PEAK_V / (0.5f * step_rad);
     if (gain > DETENT_GAIN_MAX) gain = DETENT_GAIN_MAX;
 
@@ -171,7 +191,7 @@ static float compute_detent_torque(float a, float velocity, int detents,
     }
 
     float torque = spring_torque - KNOB_DAMPING * velocity;
-    if ((detents <= 24 || detents == 101) &&
+    if ((detents <= 24 || fine_detents) &&
         now_us < click_until_us[motor_idx]) {
         torque += click_voltage[motor_idx];
     }
@@ -192,7 +212,9 @@ static int stable_notch_index(float angle_deg, int detents,
         return *previous;
     }
 
-    float margin = step * (detents == 101 ? FINE_101_HYSTERESIS : 0.08f);
+    float margin = step * (detents == 101
+        ? FINE_101_HYSTERESIS
+        : (detents == 360 ? FINE_360_HYSTERESIS : 0.08f));
     if (margin > 2.0f) margin = 2.0f;
     for (;;) {
         float centre = (float)(*previous) * step;

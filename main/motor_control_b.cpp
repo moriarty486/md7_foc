@@ -87,7 +87,7 @@ typedef enum {
 #define POSITION_INTEGRAL_LIMIT_V   0.25f
 #define POSITION_OUTPUT_LIMIT_V     1.40f
 #define POSITION_OUTPUT_RAMP_UP_V_S 50.00f
-#define POSITION_SPRING_KP_V_RAD 1.80f
+#define POSITION_SPRING_KP_V_RAD 2.45f
 #define POSITION_SPRING_DAMPING_V_RAD_S 0.05f
 
 /* FOC alignment makes voltage.q follow direction-corrected shaft coordinates.
@@ -800,13 +800,15 @@ bool motor_control_run_position(uint8_t motor_idx)
 
     bool tracking = s_position_source[motor_idx] == POSITION_SOURCE_TRACK;
     bool spring_position = tracking ||
-        s_position_source[motor_idx] == POSITION_SOURCE_SNAP;
+        s_position_source[motor_idx] == POSITION_SOURCE_SNAP ||
+        s_position_source[motor_idx] == POSITION_SOURCE_SPRING_RETURN;
     float integral_before = s_position_integral_v[motor_idx];
     float requested;
     if (spring_position) {
         /* Known-good position law from 253ba1c: direct position spring
          * plus light velocity damping, with no velocity PI or integrator.
-         * The reference used this for both SET_ANGLE and zero snap. */
+         * The reference used this for SET_ANGLE, zero snap, and the same
+         * calibrated-zero spring behavior needed by M1 bend mode. */
         s_position_integral_v[motor_idx] = 0.0f;
         requested = POSITION_SPRING_KP_V_RAD * position_error -
                     POSITION_SPRING_DAMPING_V_RAD_S * velocity;
