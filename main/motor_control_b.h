@@ -57,6 +57,12 @@ void motor_control_manual_override_to_detent(uint8_t motor_idx);
 /** Set torque percentage (-100 to +100) on a motor. */
 void motor_control_set_torque(uint8_t motor_idx, int8_t torque_pct);
 
+/** Set a smooth signed velocity target in radians/second; zero releases it. */
+void motor_control_set_velocity(uint8_t motor_idx, float velocity_rad_s);
+
+/** Run active velocity control from the owning 1 kHz motor task. */
+bool motor_control_run_velocity(uint8_t motor_idx);
+
 /** Trigger a one-shot haptic pulse (brief torque blip, auto-clears). */
 void motor_control_haptic_pulse(uint8_t motor_idx, int8_t strength);
 

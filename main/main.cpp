@@ -342,7 +342,8 @@ static void motor0_knob_task(void *arg)
         }
 
         bool position_ran = motor_control_run_position(0);
-        if (!position_ran) {
+        bool velocity_ran = !position_ran && motor_control_run_velocity(0);
+        if (!position_ran && !velocity_ran) {
             float torque = 0.0f;
             float commanded_torque = 0.0f;
             if (motor_control_is_estopped(0) ||
@@ -546,7 +547,8 @@ static void motor1_disc_task(void *arg)
         motor_control_process_commands(1);
 
         bool position_ran = motor_control_run_position(1);
-        if (!position_ran) {
+        bool velocity_ran = !position_ran && motor_control_run_velocity(1);
+        if (!position_ran && !velocity_ran) {
             float torque = 0.0f;
             float commanded_torque = 0.0f;
             motor_mode_t mode = motor_control_get_mode(1);

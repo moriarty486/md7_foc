@@ -83,6 +83,7 @@ static const cmd_info_t s_cmd_table[] = {
     {CMD_BEAT_PULSE,        3},   /* CMD + step + velocity — haptic beat */
     {CMD_LOOPER_CASCADE,    2},   /* CMD + enable (0/1) */
     {CMD_MOTOR_ESTOP,       1},   /* CMD only — accepted before READY */
+    {CMD_SET_MOTOR_VELOCITY,4},   /* CMD + motor + signed cdeg/s */
     {CMD_UART_TEST,         4},   /* CMD + seq_hi + seq_lo + (payload ≥ 1) — min len */
     {CMD_PING,              1},   /* CMD only */
 };
@@ -164,6 +165,13 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
             int8_t torque = (int8_t)data[1];
             ESP_LOGI(TAG, "SET_TORQUE motor=%u torque=%d%%", motor, torque);
             motor_control_set_torque(motor, torque);
+            break;
+        }
+        case CMD_SET_MOTOR_VELOCITY: {
+            uint8_t motor = data[0];
+            int16_t centideg_s = (int16_t)(((uint16_t)data[1] << 8) | data[2]);
+            float rad_s = (float)centideg_s * 0.000174532925f;
+            motor_control_set_velocity(motor, rad_s);
             break;
         }
         case CMD_SET_MOTOR_DETENTS: {
