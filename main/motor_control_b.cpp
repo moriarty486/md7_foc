@@ -38,6 +38,7 @@ typedef enum {
     MOTOR_CMD_SET_MODE,
     MOTOR_CMD_SET_TORQUE,
     MOTOR_CMD_SET_VELOCITY,
+    MOTOR_CMD_SET_VELOCITY_GAINS,
     MOTOR_CMD_HAPTIC,
     MOTOR_CMD_SET_DETENTS,
     MOTOR_CMD_SET_POSITION,
@@ -57,6 +58,12 @@ typedef struct {
     uint16_t value_u16;
     uint32_t duration_ms;
     float value_float;
+    /* Velocity-loop gains; NAN means "leave unchanged". */
+    float gain_p;
+    float gain_i;
+    float gain_d;
+    float gain_lpf_tf;
+    float gain_ramp;
     TaskHandle_t notify_task;
 } motor_command_t;
 
@@ -93,8 +100,14 @@ typedef enum {
 
 #define VELOCITY_TARGET_LIMIT_RAD_S 6.0f
 #define VELOCITY_OUTPUT_LIMIT_V     1.40f
+/* Stock SimpleFOC velocity gains (P=0.2/I=20) assume a CURRENT-mode inner
+ * loop; here the PID output is the phase voltage into an inertia-dominated
+ * load, so I=20 put the integral crossover at ~360 rad/s -- well past the
+ * LPF_velocity pole (1/0.01 s = 100 rad/s) -- and the loop limit-cycled
+ * rail-to-rail at ~1 Hz (measured 2026-09-12).  I/P must stay near 1 rad/s.
+ * Retune live over the serial Commander: P/I/D/F/R/S/X. */
 #define VELOCITY_PID_P              0.20f
-#define VELOCITY_PID_I              20.0f
+#define VELOCITY_PID_I              0.20f
 #define VELOCITY_PID_D              0.00f
 #define VELOCITY_OUTPUT_RAMP_V_S    1000.0f
 #define VELOCITY_LPF_TF_S           0.01f
@@ -146,6 +159,14 @@ static bool s_commanded_torque_active[2] = { false, false };
 static float s_commanded_torque_voltage[2] = { 0.0f, 0.0f };
 static bool s_velocity_active[2] = { false, false };
 static float s_velocity_target_rad_s[2] = { 0.0f, 0.0f };
+/* Velocity-loop gains, seeded from the VELOCITY_* constants above and
+ * adjustable at runtime for bench tuning.  Only the owning motor task
+ * reads or writes these. */
+static float s_velocity_pid_p[2] = { VELOCITY_PID_P, VELOCITY_PID_P };
+static float s_velocity_pid_i[2] = { VELOCITY_PID_I, VELOCITY_PID_I };
+static float s_velocity_pid_d[2] = { VELOCITY_PID_D, VELOCITY_PID_D };
+static float s_velocity_lpf_tf[2] = { VELOCITY_LPF_TF_S, VELOCITY_LPF_TF_S };
+static float s_velocity_ramp[2] = { VELOCITY_OUTPUT_RAMP_V_S, VELOCITY_OUTPUT_RAMP_V_S };
 static bool s_estopped[2] = { false, false };
 
 static BLDCMotor *motor_for(uint8_t motor_idx)
@@ -250,6 +271,21 @@ void motor_control_set_velocity(uint8_t motor_idx, float velocity_rad_s)
     command.value_float = fmaxf(-VELOCITY_TARGET_LIMIT_RAD_S,
                                 fminf(VELOCITY_TARGET_LIMIT_RAD_S,
                                       velocity_rad_s));
+    queue_command(motor_idx, &command);
+}
+
+void motor_control_set_velocity_gains(uint8_t motor_idx, float p, float i,
+                                      float d, float lpf_tf, float output_ramp)
+{
+    if (motor_idx > 1) return;
+    motor_command_t command = {};
+    command.type = MOTOR_CMD_SET_VELOCITY_GAINS;
+    /* NAN = leave that field alone. */
+    command.gain_p = isfinite(p) ? fmaxf(0.0f, p) : NAN;
+    command.gain_i = isfinite(i) ? fmaxf(0.0f, i) : NAN;
+    command.gain_d = isfinite(d) ? fmaxf(0.0f, d) : NAN;
+    command.gain_lpf_tf = isfinite(lpf_tf) ? fmaxf(0.0f, lpf_tf) : NAN;
+    command.gain_ramp = isfinite(output_ramp) ? fmaxf(1.0f, output_ramp) : NAN;
     queue_command(motor_idx, &command);
 }
 
@@ -605,13 +641,13 @@ void motor_control_process_commands(uint8_t motor_idx)
             if (s_velocity_active[motor_idx]) {
                 motor->controller = MotionControlType::velocity;
                 motor->torque_controller = TorqueControlType::voltage;
-                motor->PID_velocity.P = VELOCITY_PID_P;
-                motor->PID_velocity.I = VELOCITY_PID_I;
-                motor->PID_velocity.D = VELOCITY_PID_D;
-                motor->PID_velocity.output_ramp = VELOCITY_OUTPUT_RAMP_V_S;
+                motor->PID_velocity.P = s_velocity_pid_p[motor_idx];
+                motor->PID_velocity.I = s_velocity_pid_i[motor_idx];
+                motor->PID_velocity.D = s_velocity_pid_d[motor_idx];
+                motor->PID_velocity.output_ramp = s_velocity_ramp[motor_idx];
                 motor->PID_velocity.limit = VELOCITY_OUTPUT_LIMIT_V;
                 motor->PID_velocity.reset();
-                motor->LPF_velocity.Tf = VELOCITY_LPF_TF_S;
+                motor->LPF_velocity.Tf = s_velocity_lpf_tf[motor_idx];
                 motor->voltage_limit = VELOCITY_OUTPUT_LIMIT_V;
                 motor->velocity_limit = VELOCITY_TARGET_LIMIT_RAD_S;
                 motor->target = command.value_float;
@@ -620,6 +656,29 @@ void motor_control_process_commands(uint8_t motor_idx)
             }
             ESP_LOGI(TAG, "Motor %u velocity target=%.2f rad/s", motor_idx,
                      (double)command.value_float);
+            break;
+        case MOTOR_CMD_SET_VELOCITY_GAINS:
+            /* Any NAN field is left unchanged, so one knob can be tuned
+             * at a time.  A live loop re-applies and resets the PID. */
+            if (isfinite(command.gain_p)) s_velocity_pid_p[motor_idx] = command.gain_p;
+            if (isfinite(command.gain_i)) s_velocity_pid_i[motor_idx] = command.gain_i;
+            if (isfinite(command.gain_d)) s_velocity_pid_d[motor_idx] = command.gain_d;
+            if (isfinite(command.gain_lpf_tf)) s_velocity_lpf_tf[motor_idx] = command.gain_lpf_tf;
+            if (isfinite(command.gain_ramp)) s_velocity_ramp[motor_idx] = command.gain_ramp;
+            if (s_velocity_active[motor_idx]) {
+                motor->PID_velocity.P = s_velocity_pid_p[motor_idx];
+                motor->PID_velocity.I = s_velocity_pid_i[motor_idx];
+                motor->PID_velocity.D = s_velocity_pid_d[motor_idx];
+                motor->PID_velocity.output_ramp = s_velocity_ramp[motor_idx];
+                motor->PID_velocity.reset();
+                motor->LPF_velocity.Tf = s_velocity_lpf_tf[motor_idx];
+            }
+            ESP_LOGI(TAG, "Motor %u velocity gains P=%.3f I=%.3f D=%.4f lpf=%.4f ramp=%.0f",
+                     motor_idx, (double)s_velocity_pid_p[motor_idx],
+                     (double)s_velocity_pid_i[motor_idx],
+                     (double)s_velocity_pid_d[motor_idx],
+                     (double)s_velocity_lpf_tf[motor_idx],
+                     (double)s_velocity_ramp[motor_idx]);
             break;
         case MOTOR_CMD_HAPTIC:
             s_haptic_pulse_voltage[motor_idx] =

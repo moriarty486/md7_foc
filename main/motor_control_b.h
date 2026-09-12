@@ -60,6 +60,14 @@ void motor_control_set_torque(uint8_t motor_idx, int8_t torque_pct);
 /** Set a smooth signed velocity target in radians/second; zero releases it. */
 void motor_control_set_velocity(uint8_t motor_idx, float velocity_rad_s);
 
+/** Runtime tuning of the native SimpleFOC velocity loop (bench use).
+ *  P/I/D are SimpleFOC PID_velocity gains, lpf_tf is LPF_velocity.Tf in
+ *  seconds, output_ramp is PID_velocity.output_ramp in V/s.  Pass NAN for
+ *  any field to leave it unchanged.  Applied by the owning motor task; a
+ *  live velocity loop re-applies the new gains and resets its integrator. */
+void motor_control_set_velocity_gains(uint8_t motor_idx, float p, float i,
+                                      float d, float lpf_tf, float output_ramp);
+
 /** Run active velocity control from the owning 1 kHz motor task. */
 bool motor_control_run_velocity(uint8_t motor_idx);
 

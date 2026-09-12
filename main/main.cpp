@@ -31,6 +31,7 @@
 #include "core/pin_config_b.h"
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static const char *TAG = "FOC";
@@ -62,6 +63,18 @@ static const char *TAG = "FOC";
 #define COARSE_CLICK_MIN_VEL    0.12f
 
 #define POSITION_VELOCITY_FILTER  0.010f  /* stable damping above SSI noise */
+
+/* ── Power-on self-rotation test (bench) ────────────────────────
+ *  Spins both motors at a fixed velocity once the startup zero snap
+ *  and READY handshake have completed, so native SimpleFOC velocity
+ *  mode can be verified without Board A.  Any mode/position/torque/
+ *  E-stop command from Board A takes ownership back and ends the
+ *  test early.  Set MOTOR_BOOT_SPIN_TEST to 0 for normal builds.
+ *    20000 cdeg/s = 200 deg/s = 33 1/3 RPM
+ *    MOTOR_BOOT_SPIN_MS 0 = keep spinning until commanded otherwise */
+#define MOTOR_BOOT_SPIN_TEST    1
+#define MOTOR_BOOT_SPIN_CDEG_S  20000
+#define MOTOR_BOOT_SPIN_MS      0
 
 /* ── Knob state ────────────────────────────────────────────────── */
 static int8_t   s_last_octave   = 0;
@@ -612,6 +625,67 @@ static void motor1_disc_task(void *arg)
     }
 }
 
+#if MOTOR_BOOT_SPIN_TEST
+/* ─────────────────────────────────────────────────────────────────
+ *  Power-on self-rotation test
+ *
+ *  Drives both motors through the same native SimpleFOC velocity path
+ *  the DJ decks use (MotionControlType::velocity + move(target)), so
+ *  this exercises the real velocity controller rather than a
+ *  test-only loop.
+ *
+ *  M0 is switched to FREE_SPIN for the duration: the detent spring is
+ *  already bypassed while a velocity target is active, but the octave
+ *  detector keys off MOTOR_MODE_DETENT and would otherwise emit
+ *  spurious octave changes while the knob spins.
+ * ───────────────────────────────────────────────────────────────── */
+static void boot_spin_test_task(void *arg)
+{
+    (void)arg;
+    const float velocity_rad_s =
+        (float)MOTOR_BOOT_SPIN_CDEG_S * (float)M_PI / 18000.0f;
+
+    /* Let READY/status settle so Board A still sees an ordinary boot. */
+    vTaskDelay(pdMS_TO_TICKS(1000));
+
+    motor_control_set_mode(0, MOTOR_MODE_FREE_SPIN);
+    motor_control_set_mode(1, MOTOR_MODE_FREE_SPIN);
+    vTaskDelay(pdMS_TO_TICKS(50));   /* let the mode change land */
+
+    ESP_LOGW(TAG, "BOOT SPIN TEST: M0/M1 = %.2f rad/s (%d cdeg/s)",
+             (double)velocity_rad_s, MOTOR_BOOT_SPIN_CDEG_S);
+    motor_control_set_velocity(0, velocity_rad_s);
+    motor_control_set_velocity(1, velocity_rad_s);
+
+    /* Telemetry: measured velocity vs target, so a control hunt can be
+     * told apart from a mechanical wobble.  Tune live over USB serial —
+     * see the P/I/D/F/R/S/X Commander commands in app_main. */
+    for (int i = 0; i < 20; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+        float v0 = 0.0f, v1 = 0.0f;
+        motor_control_get_motion_snapshot(0, NULL, &v0);
+        motor_control_get_motion_snapshot(1, NULL, &v1);
+        ESP_LOGW(TAG,
+                 "SPIN %4.1fs  M0 %+5.2f (err %+5.2f)  M1 %+5.2f (err %+5.2f) rad/s",
+                 (double)((i + 1) * 0.5f),
+                 (double)v0, (double)(v0 - velocity_rad_s),
+                 (double)v1, (double)(v1 - velocity_rad_s));
+    }
+
+#if MOTOR_BOOT_SPIN_MS > 0
+    vTaskDelay(pdMS_TO_TICKS(MOTOR_BOOT_SPIN_MS));
+    motor_control_set_velocity(0, 0.0f);
+    motor_control_set_velocity(1, 0.0f);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    motor_control_set_mode(0, MOTOR_MODE_DETENT);  /* boot default */
+    motor_control_set_mode(1, MOTOR_MODE_DETENT);
+    ESP_LOGW(TAG, "BOOT SPIN TEST complete");
+#endif
+
+    vTaskDelete(NULL);
+}
+#endif /* MOTOR_BOOT_SPIN_TEST */
+
 /* ─────────────────────────────────────────────────────────────────
  *  app_main
  * ───────────────────────────────────────────────────────────────── */
@@ -847,6 +921,61 @@ extern "C" void app_main(void)
             motor_control_calibrate_zero();
         }, (char *)"calibrate zero");
 
+#if MOTOR_BOOT_SPIN_TEST
+    /* ── Velocity-loop bench tuning (applies to both motors) ──
+     *   P <v>      PID_velocity.P
+     *   I <v>      PID_velocity.I
+     *   D <v>      PID_velocity.D
+     *   F <sec>    LPF_velocity.Tf
+     *   R <V/s>    PID_velocity.output_ramp
+     *   S <rad/s>  spin target (0 = stop)
+     *   X          stop the spin
+     *  e.g.  I2   then   F0.02   then   P0.1  */
+    command.add('P', [](char *cmd) {
+        if (cmd[1] == '\0') return;
+        float v = strtof(cmd + 1, NULL);
+        for (uint8_t m = 0; m < 2; ++m)
+            motor_control_set_velocity_gains(m, v, NAN, NAN, NAN, NAN);
+    }, (char *)"velocity PID P (both motors)");
+    command.add('I', [](char *cmd) {
+        if (cmd[1] == '\0') return;
+        float v = strtof(cmd + 1, NULL);
+        for (uint8_t m = 0; m < 2; ++m)
+            motor_control_set_velocity_gains(m, NAN, v, NAN, NAN, NAN);
+    }, (char *)"velocity PID I (both motors)");
+    command.add('D', [](char *cmd) {
+        if (cmd[1] == '\0') return;
+        float v = strtof(cmd + 1, NULL);
+        for (uint8_t m = 0; m < 2; ++m)
+            motor_control_set_velocity_gains(m, NAN, NAN, v, NAN, NAN);
+    }, (char *)"velocity PID D (both motors)");
+    command.add('F', [](char *cmd) {
+        if (cmd[1] == '\0') return;
+        float v = strtof(cmd + 1, NULL);
+        for (uint8_t m = 0; m < 2; ++m)
+            motor_control_set_velocity_gains(m, NAN, NAN, NAN, v, NAN);
+    }, (char *)"velocity LPF Tf seconds (both motors)");
+    command.add('R', [](char *cmd) {
+        if (cmd[1] == '\0') return;
+        float v = strtof(cmd + 1, NULL);
+        for (uint8_t m = 0; m < 2; ++m)
+            motor_control_set_velocity_gains(m, NAN, NAN, NAN, NAN, v);
+    }, (char *)"velocity output ramp V/s (both motors)");
+    command.add('S', [](char *cmd) {
+        if (cmd[1] == '\0') return;
+        float v = strtof(cmd + 1, NULL);
+        if (!isfinite(v)) return;
+        motor_control_set_velocity(0, v);
+        motor_control_set_velocity(1, v);
+        ESP_LOGW(TAG, "Spin target %.2f rad/s on M0/M1", (double)v);
+    }, (char *)"spin target rad/s (both motors)");
+    command.add('X', [](char *) {
+        motor_control_set_velocity(0, 0.0f);
+        motor_control_set_velocity(1, 0.0f);
+        ESP_LOGW(TAG, "Spin stopped");
+    }, (char *)"stop the spin test");
+#endif
+
     SemaphoreHandle_t control_start_gate = xSemaphoreCreateCounting(2, 0);
     if (!control_start_gate) {
         ESP_LOGE(TAG, "Unable to create motor control start gate");
@@ -892,6 +1021,14 @@ extern "C" void app_main(void)
         uint8_t init_oct = 0;
         uart_comm_b_send_command(CMD_OCTAVE_SHIFT, &init_oct, 1);
     }
+
+#if MOTOR_BOOT_SPIN_TEST
+    /* ── Bench self-rotation test ───────────────────────
+     *  Runs at low priority so the 1 kHz motor tasks and the
+     *  Commander keep running normally. */
+    xTaskCreatePinnedToCore(boot_spin_test_task, "boot_spin", 3072, NULL, 4,
+                            NULL, 0);
+#endif
 
     /* ── Main loop: handle serial commands ────────────── */
     for (;;) {
