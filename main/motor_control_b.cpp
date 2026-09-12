@@ -92,11 +92,12 @@ typedef enum {
 #define POSITION_SPRING_DAMPING_V_RAD_S 0.05f
 
 #define VELOCITY_TARGET_LIMIT_RAD_S 6.0f
-#define VELOCITY_KP_V_PER_RAD_S     0.18f
-#define VELOCITY_KI_V_PER_RAD       0.55f
-#define VELOCITY_INTEGRAL_LIMIT_V   0.35f
-#define VELOCITY_OUTPUT_LIMIT_V     0.95f
-#define VELOCITY_OUTPUT_RAMP_V_S    8.0f
+#define VELOCITY_OUTPUT_LIMIT_V     1.40f
+#define VELOCITY_PID_P              0.20f
+#define VELOCITY_PID_I              20.0f
+#define VELOCITY_PID_D              0.00f
+#define VELOCITY_OUTPUT_RAMP_V_S    1000.0f
+#define VELOCITY_LPF_TF_S           0.01f
 
 /* FOC alignment makes voltage.q follow direction-corrected shaft coordinates.
  * Both motors use this convention; the prior stable detent implementation and
@@ -145,9 +146,6 @@ static bool s_commanded_torque_active[2] = { false, false };
 static float s_commanded_torque_voltage[2] = { 0.0f, 0.0f };
 static bool s_velocity_active[2] = { false, false };
 static float s_velocity_target_rad_s[2] = { 0.0f, 0.0f };
-static float s_velocity_integral_v[2] = { 0.0f, 0.0f };
-static float s_velocity_output_v[2] = { 0.0f, 0.0f };
-static int64_t s_velocity_update_at[2] = { 0, 0 };
 static bool s_estopped[2] = { false, false };
 
 static BLDCMotor *motor_for(uint8_t motor_idx)
@@ -405,6 +403,7 @@ static void configure_torque_owned(uint8_t motor_idx, float target)
     BLDCMotor *motor = motor_for(motor_idx);
     motor->controller = MotionControlType::torque;
     motor->torque_controller = TorqueControlType::voltage;
+    motor->voltage_limit = 4.5f;
     motor->target = (float)MOTOR_TORQUE_SIGN[motor_idx] * target;
 }
 
@@ -515,9 +514,6 @@ static void apply_mode_owned(uint8_t motor_idx, motor_mode_t mode)
     clear_position_owned(motor_idx);
     s_velocity_active[motor_idx] = false;
     s_velocity_target_rad_s[motor_idx] = 0.0f;
-    s_velocity_integral_v[motor_idx] = 0.0f;
-    s_velocity_output_v[motor_idx] = 0.0f;
-    s_velocity_update_at[motor_idx] = 0;
     s_commanded_torque_active[motor_idx] = false;
     s_estopped[motor_idx] = false;
     s_mode[motor_idx].store((uint8_t)mode, std::memory_order_release);
@@ -606,10 +602,22 @@ void motor_control_process_commands(uint8_t motor_idx)
             s_estopped[motor_idx] = false;
             s_velocity_target_rad_s[motor_idx] = command.value_float;
             s_velocity_active[motor_idx] = fabsf(command.value_float) > 0.01f;
-            s_velocity_integral_v[motor_idx] = 0.0f;
-            s_velocity_output_v[motor_idx] = 0.0f;
-            s_velocity_update_at[motor_idx] = esp_timer_get_time();
-            configure_torque_owned(motor_idx, 0.0f);
+            if (s_velocity_active[motor_idx]) {
+                motor->controller = MotionControlType::velocity;
+                motor->torque_controller = TorqueControlType::voltage;
+                motor->PID_velocity.P = VELOCITY_PID_P;
+                motor->PID_velocity.I = VELOCITY_PID_I;
+                motor->PID_velocity.D = VELOCITY_PID_D;
+                motor->PID_velocity.output_ramp = VELOCITY_OUTPUT_RAMP_V_S;
+                motor->PID_velocity.limit = VELOCITY_OUTPUT_LIMIT_V;
+                motor->PID_velocity.reset();
+                motor->LPF_velocity.Tf = VELOCITY_LPF_TF_S;
+                motor->voltage_limit = VELOCITY_OUTPUT_LIMIT_V;
+                motor->velocity_limit = VELOCITY_TARGET_LIMIT_RAD_S;
+                motor->target = command.value_float;
+            } else {
+                configure_torque_owned(motor_idx, 0.0f);
+            }
             ESP_LOGI(TAG, "Motor %u velocity target=%.2f rad/s", motor_idx,
                      (double)command.value_float);
             break;
@@ -728,29 +736,7 @@ bool motor_control_run_velocity(uint8_t motor_idx)
 {
     if (motor_idx > 1 || !s_velocity_active[motor_idx]) return false;
     BLDCMotor *motor = motor_for(motor_idx);
-    int64_t now = esp_timer_get_time();
-    float dt = s_velocity_update_at[motor_idx] > 0
-        ? (float)(now - s_velocity_update_at[motor_idx]) / 1000000.0f : 0.001f;
-    if (dt <= 0.0f || dt > 0.02f) dt = 0.001f;
-    s_velocity_update_at[motor_idx] = now;
-
-    float error = s_velocity_target_rad_s[motor_idx] - motor->shaft_velocity;
-    s_velocity_integral_v[motor_idx] += VELOCITY_KI_V_PER_RAD * error * dt;
-    s_velocity_integral_v[motor_idx] = fmaxf(-VELOCITY_INTEGRAL_LIMIT_V,
-        fminf(VELOCITY_INTEGRAL_LIMIT_V, s_velocity_integral_v[motor_idx]));
-    float desired = VELOCITY_KP_V_PER_RAD_S * error +
-                    s_velocity_integral_v[motor_idx];
-    desired = fmaxf(-VELOCITY_OUTPUT_LIMIT_V,
-                    fminf(VELOCITY_OUTPUT_LIMIT_V, desired));
-    float max_delta = VELOCITY_OUTPUT_RAMP_V_S * dt;
-    float delta = desired - s_velocity_output_v[motor_idx];
-    if (delta > max_delta) delta = max_delta;
-    if (delta < -max_delta) delta = -max_delta;
-    s_velocity_output_v[motor_idx] += delta;
-
-    motor->target = motor_control_apply_polarity(
-        motor_idx, s_velocity_output_v[motor_idx]);
-    motor->move();
+    motor->move(s_velocity_target_rad_s[motor_idx]);
     return true;
 }
 

@@ -28,7 +28,7 @@
 #define CMD_SET_MOTOR_DETENTS  0x14  /* + motor(1) + detents(2, big-endian) */
 #define CMD_READ_BOTH_ANGLES   0x15  /* → m0_hi + m0_lo + m1_hi + m1_lo */
 #define CMD_OCTAVE_SHIFT       0x16  /* Board B→A: + octave(1) [signed int8] */
-#define CMD_MOTOR_STATUS       0x17  /* Board B→A periodic: [m0_hi, m0_lo, m1_hi, m1_lo, octave, m0_notch, m1_notch] */
+#define CMD_MOTOR_STATUS       0x17  /* B→A: angles(4), octave, notches(2), signed velocity cdeg/s(4) */
 #define CMD_CALIBRATE_ZERO      0x18  /* Board A→B: reset zero-point calibration */
 #define CMD_SNAP_TO_ZERO        0x19  /* + motor_mask(1): 0x01=M0, 0x02=M1, 0x03=both */
 #define CMD_MANUAL_OVERRIDE     0x1A  /* B→A: + motor(1) — user grabbed knob, auto-positioning stopped */

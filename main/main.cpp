@@ -478,14 +478,30 @@ static void motor0_knob_task(void *arg)
             motor_cascade_update((uint8_t)m0_notch_foc, m1_foc_out, m0_det, m1_det,
                                  &m1_foc_out, &cascade_changed);
 
-            uint8_t payload[7] = {
+            float m0_velocity_rad_s = 0.0f, m1_velocity_rad_s = 0.0f;
+            motor_control_get_motion_snapshot(0, NULL, &m0_velocity_rad_s);
+            motor_control_get_motion_snapshot(1, NULL, &m1_velocity_rad_s);
+            int32_t v0_scaled = (int32_t)lroundf(
+                m0_velocity_rad_s * 18000.0f / (float)M_PI);
+            int32_t v1_scaled = (int32_t)lroundf(
+                m1_velocity_rad_s * 18000.0f / (float)M_PI);
+            if (v0_scaled > INT16_MAX) v0_scaled = INT16_MAX;
+            if (v0_scaled < INT16_MIN) v0_scaled = INT16_MIN;
+            if (v1_scaled > INT16_MAX) v1_scaled = INT16_MAX;
+            if (v1_scaled < INT16_MIN) v1_scaled = INT16_MIN;
+            int16_t v0 = (int16_t)v0_scaled;
+            int16_t v1 = (int16_t)v1_scaled;
+
+            uint8_t payload[11] = {
                 (uint8_t)(a0 >> 8), (uint8_t)(a0 & 0xFF),
                 (uint8_t)(a1 >> 8), (uint8_t)(a1 & 0xFF),
                 (uint8_t)current_octave,
-                (uint8_t)m0_notch_foc, (uint8_t)m1_notch_foc
+                (uint8_t)m0_notch_foc, (uint8_t)m1_notch_foc,
+                (uint8_t)((uint16_t)v0 >> 8), (uint8_t)v0,
+                (uint8_t)((uint16_t)v1 >> 8), (uint8_t)v1,
             };
             if (uart_comm_b_status_enabled()) {
-                uart_comm_b_send_command(CMD_MOTOR_STATUS, payload, 7);
+                uart_comm_b_send_command(CMD_MOTOR_STATUS, payload, sizeof(payload));
             }
         }
 
