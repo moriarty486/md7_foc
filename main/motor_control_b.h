@@ -68,6 +68,14 @@ void motor_control_set_velocity(uint8_t motor_idx, float velocity_rad_s);
 void motor_control_set_velocity_gains(uint8_t motor_idx, float p, float i,
                                       float d, float lpf_tf, float output_ramp);
 
+/** DJ deck platter spin, owned by this board.
+ *  on=true spins the platter at 33 1/3 RPM (200 deg/s) through
+ *  motor_control_set_velocity(); on=false commands zero and releases it.
+ *  The nominal speed lives here so Board A only signals deck transport
+ *  state.  Any mode/position/torque/E-stop command still takes ownership
+ *  back, exactly as for an explicit velocity target. */
+void motor_control_set_dj_spin(uint8_t motor_idx, bool on);
+
 /** Run active velocity control from the owning 1 kHz motor task. */
 bool motor_control_run_velocity(uint8_t motor_idx);
 

@@ -99,18 +99,44 @@ typedef enum {
 #define POSITION_SPRING_DAMPING_V_RAD_S 0.05f
 
 #define VELOCITY_TARGET_LIMIT_RAD_S 6.0f
-#define VELOCITY_OUTPUT_LIMIT_V     1.40f
+/* Voltage ceiling for the velocity loop.  Raised from 1.40 V: after a hold the
+ * only thing that spins the disc back up is P*error, so the ceiling has to sit
+ * above that push or the catch-up clips.  Still far below the 4.5 V torque-mode
+ * limit, and the release anti-windup keeps it from being held on. */
+#define VELOCITY_OUTPUT_LIMIT_V     2.00f
 /* Stock SimpleFOC velocity gains (P=0.2/I=20) assume a CURRENT-mode inner
  * loop; here the PID output is the phase voltage into an inertia-dominated
  * load, so I=20 put the integral crossover at ~360 rad/s -- well past the
  * LPF_velocity pole (1/0.01 s = 100 rad/s) -- and the loop limit-cycled
  * rail-to-rail at ~1 Hz (measured 2026-09-12).  I/P must stay near 1 rad/s.
+ * P is set by the snap-back requirement: released from a stall at 0 rad/s the
+ * push is P*3.49, so 0.45 gives ~1.57 V of catch-up instead of the old 0.7 V
+ * (~2.5x faster spin-up) without ringing.
  * Retune live over the serial Commander: P/I/D/F/R/S/X. */
-#define VELOCITY_PID_P              0.20f
+#define VELOCITY_PID_P              0.45f
 #define VELOCITY_PID_I              0.20f
 #define VELOCITY_PID_D              0.00f
 #define VELOCITY_OUTPUT_RAMP_V_S    1000.0f
 #define VELOCITY_LPF_TF_S           0.01f
+/* Held-platter detection: shaft nearly stopped while the commanded target is
+ * still far away.  Used to discard PID windup at the instant the platter is
+ * released -- see motor_control_run_velocity(). */
+/* Hand overspeed (fast-forward nudge): see motor_control_run_velocity(). */
+#define VELOCITY_OVERRUN_ERROR_RAD_S 1.00f
+#define VELOCITY_HELD_SPEED_RAD_S   0.50f
+#define VELOCITY_HELD_ERROR_RAD_S   1.00f
+
+/* Telemetry-only speed smoothing.  The shaft velocity in the status frame is
+ * what Board A maps to the DJ deck's playback rate, and this vendored
+ * SimpleFOC publishes the raw 1 kHz estimator (move() reads shaftVelocity()
+ * straight into shaft_velocity; LPF_velocity is never applied).  At 200 deg/s
+ * the MT6701's 0.022 deg/count quantisation makes each single-sample estimate
+ * good to only ~5%, which lands in the audio as pitch flutter.  One-pole,
+ * ~50 ms at the 1 kHz publish cadence: the control loop keeps using the raw
+ * estimate, and a hand-scratch still feels immediate.  The DJ readout watched
+ * through [DJDBG] should show x=1.0000 +-0.5% instead of swinging ~1.03/0.95. */
+#define VELOCITY_TELEMETRY_TAU_S    0.05f
+#define VELOCITY_TELEMETRY_ALPHA    (0.001f / (0.001f + VELOCITY_TELEMETRY_TAU_S))
 
 /* FOC alignment makes voltage.q follow direction-corrected shaft coordinates.
  * Both motors use this convention; the prior stable detent implementation and
@@ -127,6 +153,7 @@ static std::atomic<uint8_t> s_mode[2] = {
 static std::atomic<uint16_t> s_detents[2] = { 5, 5 };
 static std::atomic<float> s_angle_deg[2] = { 0.0f, 0.0f };
 static std::atomic<float> s_velocity_rad_s[2] = { 0.0f, 0.0f };
+static float s_velocity_publish_rad_s[2] = { 0.0f, 0.0f };
 static std::atomic<uint32_t> s_motion_sequence[2] = { 0, 0 };
 static std::atomic<float> s_calibration_candidate[2] = { 0.0f, 0.0f };
 static std::atomic<float> s_calibration_commit_offset[2] = { 0.0f, 0.0f };
@@ -159,6 +186,9 @@ static bool s_commanded_torque_active[2] = { false, false };
 static float s_commanded_torque_voltage[2] = { 0.0f, 0.0f };
 static bool s_velocity_active[2] = { false, false };
 static float s_velocity_target_rad_s[2] = { 0.0f, 0.0f };
+/* True while the disc is being held against the commanded spin. */
+static bool s_velocity_held[2] = { false, false };
+static bool s_velocity_overrun[2] = { false, false };
 /* Velocity-loop gains, seeded from the VELOCITY_* constants above and
  * adjustable at runtime for bench tuning.  Only the owning motor task
  * reads or writes these. */
@@ -289,6 +319,21 @@ void motor_control_set_velocity_gains(uint8_t motor_idx, float p, float i,
     queue_command(motor_idx, &command);
 }
 
+/* DJ deck platter: 33 1/3 RPM = 200 deg/s.  Board B owns this constant;
+ * Board A only signals "deck playing / stopped".  Board A's scrub maths
+ * still assumes this nominal speed, so keep the two in step. */
+#define DJ_PLATTER_SPEED_RAD_S 3.4906585f
+
+void motor_control_set_dj_spin(uint8_t motor_idx, bool on)
+{
+    if (motor_idx > 1) return;
+    motor_control_set_velocity(motor_idx,
+                               on ? DJ_PLATTER_SPEED_RAD_S : 0.0f);
+    ESP_LOGI(TAG, "Motor %u DJ spin %s (%.2f rad/s)", motor_idx,
+             on ? "START" : "STOP",
+             (double)(on ? DJ_PLATTER_SPEED_RAD_S : 0.0f));
+}
+
 /* ─────────────────────────────────────────────────
  *  Haptic pulse (one-shot, self-clearing)
  * ───────────────────────────────────────────────── */
@@ -390,10 +435,17 @@ void motor_control_publish_angle(uint8_t motor_idx, float raw_angle_rad)
                 180.0f / (float)M_PI;
     deg = fmodf(deg, 360.0f);
     if (deg < 0.0f) deg += 360.0f;
+    /* Smooth the published velocity (telemetry only -- the control loop uses
+     * motor->shaft_velocity directly).  Called from the 1 kHz motor task, so
+     * the fixed alpha is ~50 ms; see VELOCITY_TELEMETRY_* above. */
+    float v_raw = motor_for(motor_idx)->shaft_velocity;
+    float v_ema = s_velocity_publish_rad_s[motor_idx] +
+                  VELOCITY_TELEMETRY_ALPHA *
+                  (v_raw - s_velocity_publish_rad_s[motor_idx]);
+    s_velocity_publish_rad_s[motor_idx] = v_ema;
     s_motion_sequence[motor_idx].fetch_add(1, std::memory_order_acq_rel);
     s_angle_deg[motor_idx].store(deg, std::memory_order_relaxed);
-    s_velocity_rad_s[motor_idx].store(
-        motor_for(motor_idx)->shaft_velocity, std::memory_order_relaxed);
+    s_velocity_rad_s[motor_idx].store(v_ema, std::memory_order_relaxed);
     s_motion_sequence[motor_idx].fetch_add(1, std::memory_order_release);
 }
 
@@ -638,6 +690,8 @@ void motor_control_process_commands(uint8_t motor_idx)
             s_estopped[motor_idx] = false;
             s_velocity_target_rad_s[motor_idx] = command.value_float;
             s_velocity_active[motor_idx] = fabsf(command.value_float) > 0.01f;
+            s_velocity_held[motor_idx] = false;
+            s_velocity_overrun[motor_idx] = false;
             if (s_velocity_active[motor_idx]) {
                 motor->controller = MotionControlType::velocity;
                 motor->torque_controller = TorqueControlType::voltage;
@@ -795,7 +849,41 @@ bool motor_control_run_velocity(uint8_t motor_idx)
 {
     if (motor_idx > 1 || !s_velocity_active[motor_idx]) return false;
     BLDCMotor *motor = motor_for(motor_idx);
-    motor->move(s_velocity_target_rad_s[motor_idx]);
+    const float target = s_velocity_target_rad_s[motor_idx];
+
+    /* A hand holding the platter lets the integrator charge up to the voltage
+     * rail (SimpleFOC clamps it at +/-limit).  If that charge survives the
+     * release, the loop keeps commanding rail voltage while the integral
+     * unwinds -- the disc spins well above 33 1/3 RPM "catching up" for
+     * seconds.  So detect the held state and, the moment it ends, drop the
+     * windup: the disc then accelerates back to the commanded speed on the
+     * proportional term alone and stops there.  Holding torque while the
+     * disc is actually held is unchanged (still the full voltage limit). */
+    float error = target - motor->shaft_velocity;
+    bool held = fabsf(motor->shaft_velocity) < VELOCITY_HELD_SPEED_RAD_S &&
+                fabsf(error) > VELOCITY_HELD_ERROR_RAD_S;
+    if (s_velocity_held[motor_idx] && !held) {
+        motor->PID_velocity.reset();
+    }
+    s_velocity_held[motor_idx] = held;
+
+    /* A hand fast-forwarding the disc keeps the loop's error large and
+     * negative for as long as the push lasts, which charges PID_velocity's
+     * integral NEGATIVE (down to -limit).  On release that charge keeps
+     * braking the disc straight through the target: the deck dipped to
+     * ~0.7x and took ~8 s to crawl back while the charge unwound
+     * (measured 2026-09-13).  Drop the charge the moment the disc falls back
+     * inside the band; the return from overspeed is then pure P-braking and
+     * settles without dipping under nominal.  A hand *dragging* the disc
+     * (positive error) is deliberately left alone -- the positive charge is
+     * what makes the catch-up snappy. */
+    bool overrun = error < -VELOCITY_OVERRUN_ERROR_RAD_S;
+    if (s_velocity_overrun[motor_idx] && !overrun) {
+        motor->PID_velocity.reset();
+    }
+    s_velocity_overrun[motor_idx] = overrun;
+
+    motor->move(target);
     return true;
 }
 

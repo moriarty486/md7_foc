@@ -36,6 +36,8 @@
 #define CMD_LOOPER_CASCADE_ACK  0x1C  /* B→A: + enable(1) + ok(1) — cascade state confirmed */
 #define CMD_MOTOR_ESTOP         0x1D  /* A→B: immediate latched stop, no payload */
 #define CMD_SET_MOTOR_VELOCITY  0x1E  /* + motor(1) + signed centideg/s hi,lo */
+#define CMD_DJ_SPIN            0x1F  /* A→B: + motor(1) + on(1) — Board B owns the
+                                      * 33 1/3 RPM deck platter spin */
 #define CMD_UART_TEST          0x50  /* Board A→B: + seq(2) + payload(N) — echo back as CMD_UART_TEST_ACK */
 #define CMD_UART_TEST_ACK      0x51  /* Board B→A: + seq(2) + payload(N) — test echo reply */
 #define CMD_NOTE_ON            0x30  /* + note(1) + velocity(1) */

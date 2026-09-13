@@ -84,6 +84,7 @@ static const cmd_info_t s_cmd_table[] = {
     {CMD_LOOPER_CASCADE,    2},   /* CMD + enable (0/1) */
     {CMD_MOTOR_ESTOP,       1},   /* CMD only — accepted before READY */
     {CMD_SET_MOTOR_VELOCITY,4},   /* CMD + motor + signed cdeg/s */
+    {CMD_DJ_SPIN,           3},   /* CMD + motor + on/off — Board B owns the spin */
     {CMD_UART_TEST,         4},   /* CMD + seq_hi + seq_lo + (payload ≥ 1) — min len */
     {CMD_PING,              1},   /* CMD only */
 };
@@ -172,6 +173,11 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
             int16_t centideg_s = (int16_t)(((uint16_t)data[1] << 8) | data[2]);
             float rad_s = (float)centideg_s * 0.000174532925f;
             motor_control_set_velocity(motor, rad_s);
+            break;
+        }
+        case CMD_DJ_SPIN: {
+            uint8_t motor = data[0];
+            motor_control_set_dj_spin(motor, data[1] != 0);
             break;
         }
         case CMD_SET_MOTOR_DETENTS: {
