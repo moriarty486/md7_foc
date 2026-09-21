@@ -324,6 +324,17 @@ void motor_control_set_velocity_gains(uint8_t motor_idx, float p, float i,
  * still assumes this nominal speed, so keep the two in step. */
 #define DJ_PLATTER_SPEED_RAD_S 3.4906585f
 
+/* Learned steady-state drive voltage for the DJ platter speed.  Starting the
+ * velocity loop from a reset integral crawls up at I*error ~ 0.7 V/s to the
+ * 1.4 V limit and then takes ~10 s to settle the last 5% — the DJ deck,
+ * being platter-master, faithfully follows that crawl and sounds ~5% slow
+ * right after its start grace.  While settled we record the applied q
+ * voltage and re-use it as the PID integral precharge on the next start, so
+ * the platter reaches 33 1/3 RPM in about a second. */
+static float    s_dj_hold_voltage[2] = { 0.0f, 0.0f };
+static uint16_t s_dj_settle_cnt[2]   = { 0, 0 };
+#define DJ_HOLD_SETTLE_TICKS 500   /* 0.5 s at the 1 kHz velocity loop */
+
 void motor_control_set_dj_spin(uint8_t motor_idx, bool on)
 {
     if (motor_idx > 1) return;
@@ -701,6 +712,14 @@ void motor_control_process_commands(uint8_t motor_idx)
                 motor->PID_velocity.output_ramp = s_velocity_ramp[motor_idx];
                 motor->PID_velocity.limit = VELOCITY_OUTPUT_LIMIT_V;
                 motor->PID_velocity.reset();
+                /* Precharge with the learned DJ hold voltage: without it the
+                 * platter crawls up for ~10 s and the platter-master deck
+                 * sounds slow while it does.  Harmless for other targets. */
+                if (fabsf(command.value_float - DJ_PLATTER_SPEED_RAD_S) < 0.1f &&
+                    fabsf(s_dj_hold_voltage[motor_idx]) > 0.05f) {
+                    motor->PID_velocity.set_integral(
+                        s_dj_hold_voltage[motor_idx]);
+                }
                 motor->LPF_velocity.Tf = s_velocity_lpf_tf[motor_idx];
                 motor->voltage_limit = VELOCITY_OUTPUT_LIMIT_V;
                 motor->velocity_limit = VELOCITY_TARGET_LIMIT_RAD_S;
@@ -882,6 +901,18 @@ bool motor_control_run_velocity(uint8_t motor_idx)
         motor->PID_velocity.reset();
     }
     s_velocity_overrun[motor_idx] = overrun;
+
+    /* Learn the steady-state drive voltage for the DJ platter speed (see
+     * s_dj_hold_voltage): only after the loop has actually been settled at
+     * speed for a while, so a transient catch-up voltage is never recorded. */
+    if (fabsf(target - DJ_PLATTER_SPEED_RAD_S) < 0.1f &&
+        fabsf(error) < 0.1f) {
+        if (++s_dj_settle_cnt[motor_idx] > DJ_HOLD_SETTLE_TICKS) {
+            s_dj_hold_voltage[motor_idx] = motor->voltage.q;
+        }
+    } else {
+        s_dj_settle_cnt[motor_idx] = 0;
+    }
 
     motor->move(target);
     return true;
