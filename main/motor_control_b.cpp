@@ -204,6 +204,42 @@ static BLDCMotor *motor_for(uint8_t motor_idx)
     return motor_idx == 0 ? &motor0 : &motor1;
 }
 
+/* ── User frame (what the hands and Board A see) ───────────────────────
+ * Both knobs were developed and tuned on the reference phase wiring, where
+ * FOC alignment reported MOTOR_USER_DIR for every motor.  Swapping any two
+ * motor phase wires flips sensor_direction, which mirrors the FOC frame:
+ * the wheel would count backwards and the platter would spin the wrong way.
+ * The application therefore lives in the *user* frame
+ *
+ *      u = sign·φ − off        sign = user_sign, φ = shaft_angle,
+ *                              off = s_angle_offset (calibration)
+ *
+ * and only the sensor/actuator seams convert.  As an affine map it is its
+ * own inverse, so in the calibrated angle c = φ − off:
+ *
+ *      u = sign·c + (sign−1)·off
+ *
+ * With the reference wiring (sign = +1, k = 0) every conversion below is the
+ * identity, so an unswapped motor behaves exactly as it did before.      */
+static constexpr int8_t MOTOR_USER_DIR[2] = { -1, -1 };
+
+int8_t motor_control_user_sign(uint8_t motor_idx)
+{
+    if (motor_idx > 1) return 1;
+    int8_t d = (int8_t)motor_for(motor_idx)->sensor_direction;
+    if (d != 1 && d != -1) return 1;      /* alignment not done yet */
+    return (d == MOTOR_USER_DIR[motor_idx]) ? 1 : -1;
+}
+
+/** Convert a calibrated FOC angle into the user frame (and back — the map
+ *  is its own inverse).  See the frame comment above. */
+float motor_control_user_from_cal(uint8_t motor_idx, float cal_rad)
+{
+    int8_t sign = motor_control_user_sign(motor_idx);
+    if (sign == 1) return cal_rad;
+    return -cal_rad - 2.0f * s_angle_offset[motor_idx];
+}
+
 static bool queue_command(uint8_t motor_idx, const motor_command_t *command)
 {
     if (motor_idx > 1 || !s_command_queue[motor_idx]) return false;
@@ -289,7 +325,10 @@ void motor_control_set_torque(uint8_t motor_idx, int8_t torque_pct)
 
     motor_command_t command = {};
     command.type = MOTOR_CMD_SET_TORQUE;
-    command.signed_value = torque_pct;
+    /* Board A asks for torque in the user frame (which way the knob should
+     * be pushed); the actuator needs it in the FOC frame. */
+    command.signed_value = (int8_t)(motor_control_user_sign(motor_idx) *
+                                    torque_pct);
     queue_command(motor_idx, &command);
 }
 
@@ -338,8 +377,12 @@ static uint16_t s_dj_settle_cnt[2]   = { 0, 0 };
 void motor_control_set_dj_spin(uint8_t motor_idx, bool on)
 {
     if (motor_idx > 1) return;
-    motor_control_set_velocity(motor_idx,
-                               on ? DJ_PLATTER_SPEED_RAD_S : 0.0f);
+    /* "Spin" means forward as the user knows it — reflect into FOC so the
+     * platter always turns the same way physically. */
+    motor_control_set_velocity(
+        motor_idx,
+        (float)motor_control_user_sign(motor_idx) *
+            (on ? DJ_PLATTER_SPEED_RAD_S : 0.0f));
     ESP_LOGI(TAG, "Motor %u DJ spin %s (%.2f rad/s)", motor_idx,
              on ? "START" : "STOP",
              (double)(on ? DJ_PLATTER_SPEED_RAD_S : 0.0f));
@@ -442,7 +485,11 @@ void motor_control_get_both_angles_deg(float *m0_deg, float *m1_deg)
 void motor_control_publish_angle(uint8_t motor_idx, float raw_angle_rad)
 {
     if (motor_idx > 1) return;
-    float deg = (raw_angle_rad - s_angle_offset[motor_idx]) *
+    /* Published for Board A: express angle and velocity in the user frame
+     * so the UI sees the same numbers whichever way the phases are wired. */
+    float deg = motor_control_user_from_cal(
+                    motor_idx,
+                    raw_angle_rad - s_angle_offset[motor_idx]) *
                 180.0f / (float)M_PI;
     deg = fmodf(deg, 360.0f);
     if (deg < 0.0f) deg += 360.0f;
@@ -456,7 +503,9 @@ void motor_control_publish_angle(uint8_t motor_idx, float raw_angle_rad)
     s_velocity_publish_rad_s[motor_idx] = v_ema;
     s_motion_sequence[motor_idx].fetch_add(1, std::memory_order_acq_rel);
     s_angle_deg[motor_idx].store(deg, std::memory_order_relaxed);
-    s_velocity_rad_s[motor_idx].store(v_ema, std::memory_order_relaxed);
+    s_velocity_rad_s[motor_idx].store(
+        (float)motor_control_user_sign(motor_idx) * v_ema,
+        std::memory_order_relaxed);
     s_motion_sequence[motor_idx].fetch_add(1, std::memory_order_release);
 }
 
@@ -588,7 +637,9 @@ static void arm_position_raw_owned(uint8_t motor_idx, float target_raw,
     if (motor_idx == 0 && source == POSITION_SOURCE_TRACK) {
         s_m0_auto_positioning = true;
         s_m0_octave_frozen = true;
-        s_m0_auto_target_rad = s_position_target_cal_rad[motor_idx];
+        /* The grab detector compares against the live user angle. */
+        s_m0_auto_target_rad = motor_control_user_from_cal(
+            motor_idx, s_position_target_cal_rad[motor_idx]);
         s_m0_new_target = true;
     }
 }
@@ -608,6 +659,20 @@ static void arm_position_calibrated_owned(uint8_t motor_idx, float target_cal,
                            notify_task);
 }
 
+/** Position command in the user frame (Board A angles, cascade targets, the
+ *  calibrated-zero snap).  Converts through motor_control_user_from_cal,
+ *  which is the identity on the reference wiring. */
+static void arm_position_user_owned(uint8_t motor_idx, float target_user,
+                                    uint32_t duration_ms,
+                                    position_source_t source,
+                                    float kick_voltage, uint32_t kick_ms,
+                                    TaskHandle_t notify_task = NULL)
+{
+    arm_position_calibrated_owned(
+        motor_idx, wrap_2pi(motor_control_user_from_cal(motor_idx, target_user)),
+        duration_ms, source, kick_voltage, kick_ms, notify_task);
+}
+
 static void apply_mode_owned(uint8_t motor_idx, motor_mode_t mode)
 {
     clear_position_owned(motor_idx);
@@ -624,8 +689,9 @@ static void apply_mode_owned(uint8_t motor_idx, motor_mode_t mode)
     }
 
     if (mode == MOTOR_MODE_SPRING_RETURN) {
-        arm_position_calibrated_owned(motor_idx, 0.0f, 0,
-                                      POSITION_SOURCE_SPRING_RETURN, 0.0f, 0);
+        /* Spring back to the calibrated zero — in the user frame. */
+        arm_position_user_owned(motor_idx, 0.0f, 0,
+                                POSITION_SOURCE_SPRING_RETURN, 0.0f, 0);
     }
 
     ESP_LOGI(TAG, "Motor %u mode=%u", motor_idx, (unsigned)mode);
@@ -778,7 +844,7 @@ void motor_control_process_commands(uint8_t motor_idx)
                 }
                 s_m0_override_ts = 0;
             }
-            arm_position_calibrated_owned(
+            arm_position_user_owned(
                 motor_idx,
                 (float)command.value_u16 * (float)M_PI / 18000.0f,
                 0, POSITION_SOURCE_TRACK, 0.0f, 0);
@@ -788,9 +854,10 @@ void motor_control_process_commands(uint8_t motor_idx)
                 s_position_source[motor_idx] == POSITION_SOURCE_SNAP &&
                 !s_snap_group_validated[motor_idx].load(
                     std::memory_order_acquire)) break;
-            arm_position_calibrated_owned(motor_idx, 0.0f, 0,
-                                          POSITION_SOURCE_SNAP, 0.0f, 0,
-                                          command.notify_task);
+            /* Zero in the user frame: the spot the user calibrated. */
+            arm_position_user_owned(motor_idx, 0.0f, 0,
+                                    POSITION_SOURCE_SNAP, 0.0f, 0,
+                                    command.notify_task);
             ESP_LOGI(TAG, "Motor %u zero snap start: angle=%.2f deg vel=%.2f rad/s",
                      motor_idx,
                      (double)(wrap_2pi(motor->shaft_angle -
@@ -803,15 +870,19 @@ void motor_control_process_commands(uint8_t motor_idx)
                 s_position_source[motor_idx] == POSITION_SOURCE_SNAP &&
                 !s_snap_group_validated[motor_idx].load(
                     std::memory_order_acquire)) break;
+            /* One detent forward as the user sees it: +1 user notch means
+             * sign·step in the calibrated frame, and the kick must shove the
+             * same way (it is applied as a raw FOC voltage). */
+            int8_t sign = motor_control_user_sign(motor_idx);
             uint16_t detents = motor_control_get_detents(motor_idx);
             float step = 2.0f * (float)M_PI / (float)detents;
             float current_cal = wrap_2pi(motor->shaft_angle -
                                          s_angle_offset[motor_idx]);
             float nearest = roundf(current_cal / step);
-            float next = wrap_2pi((nearest + 1.0f) * step);
+            float next = wrap_2pi((nearest + (float)sign) * step);
             arm_position_calibrated_owned(motor_idx, next, 300,
                                           POSITION_SOURCE_BEAT,
-                                          0.25f * 4.5f, 15);
+                                          (float)sign * 0.25f * 4.5f, 15);
             break;
         }
         case MOTOR_CMD_OVERRIDE_POSITION:
@@ -819,7 +890,7 @@ void motor_control_process_commands(uint8_t motor_idx)
                 s_position_source[motor_idx] == POSITION_SOURCE_SNAP &&
                 !s_snap_group_validated[motor_idx].load(
                     std::memory_order_acquire)) break;
-            arm_position_calibrated_owned(
+            arm_position_user_owned(
                 motor_idx,
                 (float)command.value_u16 * (float)M_PI / 18000.0f,
                 command.duration_ms, POSITION_SOURCE_OVERRIDE, 0.0f, 0);
@@ -836,7 +907,9 @@ void motor_control_process_commands(uint8_t motor_idx)
                 s_position_source[motor_idx] == POSITION_SOURCE_SNAP &&
                 !s_snap_group_validated[motor_idx].load(
                     std::memory_order_acquire)) break;
-            float delta = command.value_float * (float)M_PI / 180.0f;
+            /* Delta in the user frame → sign·delta in the FOC frame. */
+            float delta = (float)motor_control_user_sign(motor_idx) *
+                          command.value_float * (float)M_PI / 180.0f;
             float base_raw = s_position_active[motor_idx]
                 ? s_position_target_raw_rad[motor_idx] : motor->shaft_angle;
             float base_cal = s_position_active[motor_idx]
@@ -848,8 +921,13 @@ void motor_control_process_commands(uint8_t motor_idx)
             break;
         }
         case MOTOR_CMD_CAPTURE_ZERO:
+            /* Store the offset that puts the user-frame zero here: with a
+             * phase-wire flip the user angle is mirrored (u = sign·φ − off),
+             * so the captured FOC angle needs the same reflection. */
             s_calibration_candidate[motor_idx].store(
-                wrap_2pi(motor->shaft_angle), std::memory_order_release);
+                wrap_2pi((float)motor_control_user_sign(motor_idx) *
+                         motor->shaft_angle),
+                std::memory_order_release);
             if (command.notify_task) xTaskNotifyGive(command.notify_task);
             break;
         case MOTOR_CMD_ESTOP:

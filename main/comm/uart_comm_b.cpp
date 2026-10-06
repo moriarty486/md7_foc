@@ -172,6 +172,9 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
             uint8_t motor = data[0];
             int16_t centideg_s = (int16_t)(((uint16_t)data[1] << 8) | data[2]);
             float rad_s = (float)centideg_s * 0.000174532925f;
+            /* Signed velocity is user-frame: "forward" stays forward
+             * whichever way the phase wires are connected. */
+            rad_s *= (float)motor_control_user_sign(motor);
             motor_control_set_velocity(motor, rad_s);
             break;
         }

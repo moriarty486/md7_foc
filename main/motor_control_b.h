@@ -104,8 +104,18 @@ bool motor_control_override_angle(uint8_t motor_idx, uint16_t centideg,
 /** Clear an indefinite override (duration_ms=0). */
 void motor_control_override_clear(uint8_t motor_idx);
 
-/** Read a single motor's current angle in degrees (0.0–360.0). */
+/** Read a single motor's current angle in degrees (0.0–360.0), in the user
+ *  frame — the frame the knobs and Board A were tuned in. */
 float motor_control_get_angle_deg(uint8_t motor_idx);
+
+/** +1 when the motor's FOC alignment matches the reference wiring, −1 when a
+ *  phase-wire swap mirrored it.  Everything crossing the board boundary is
+ *  expressed in the user frame; see the frame comment in motor_control_b. */
+int8_t motor_control_user_sign(uint8_t motor_idx);
+
+/** Convert a calibrated FOC angle into the user frame, and back — the map is
+ *  its own inverse and is the identity for an unswapped motor. */
+float motor_control_user_from_cal(uint8_t motor_idx, float cal_rad);
 
 /** Read both motor angles in degrees. */
 void motor_control_get_both_angles_deg(float *m0_deg, float *m1_deg);
