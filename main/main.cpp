@@ -339,18 +339,26 @@ static void motor0_knob_task(void *arg)
         float raw_angle = motor0.shaft_angle;           /* rad */
         float angle     = raw_angle - s_angle_offset[0];   /* calibrated */
         float velocity  = motor0.shaft_velocity;        /* rad/s */
+        const int8_t m0_user_sign = motor_control_user_sign(0);
 
-        /* ── Normalise to [-π, +π] ────────────────────── */
-        float a = fmodf(angle, 2.0f * (float)M_PI);
-        if (a >  (float)M_PI) a -= 2.0f * (float)M_PI;
-        if (a < -(float)M_PI) a += 2.0f * (float)M_PI;
+        /* ── Normalise to [-π, +π] ──────────────────────
+         *  The detent law, region index, octave detector and auto-position
+         *  tracking all live in the *user* frame, so both the wheel
+         *  direction and the calibrated zero behave the same whichever way
+         *  the phase wires are connected (see motor_control_b.cpp). */
+        float u = fmodf(motor_control_user_from_cal(0, angle),
+                        2.0f * (float)M_PI);
+        if (u >  (float)M_PI) u -= 2.0f * (float)M_PI;
+        if (u < -(float)M_PI) u += 2.0f * (float)M_PI;
+        float a = u;                                    /* user angle */
+        float detent_velocity = (float)m0_user_sign * velocity;
 
         /* ── Compute detent torque + region info ────── */
         int raw;
         float region_center;
         uint16_t m0_detents = motor_control_get_detents(0);
         float detent_torque = compute_detent_torque(
-            a, velocity, (int)m0_detents, 0, &raw, &region_center);
+            a, detent_velocity, (int)m0_detents, 0, &raw, &region_center);
         float step_rad = (2.0f * (float)M_PI) /
                  (float)m0_detents;
 
@@ -372,11 +380,13 @@ static void motor0_knob_task(void *arg)
                 torque = 0.0f;
             } else if (motor_control_get_commanded_torque(0,
                                                           &commanded_torque)) {
-                torque = commanded_torque;
+                torque = commanded_torque;      /* already FOC (set at the API) */
             } else if (motor_control_get_mode(0) == MOTOR_MODE_DETENT) {
-                torque = detent_torque;
+                /* The detent law works in the user frame; the actuator wants
+                 * FOC — reflect (no-op on the reference wiring). */
+                torque = (float)m0_user_sign * detent_torque;
             }
-            torque += motor_control_get_haptic_voltage(0);
+            torque += motor_control_get_haptic_voltage(0);   /* FOC volts */
             motor0.target = motor_control_apply_polarity(0, torque);
             motor0.move();
         }
@@ -479,25 +489,26 @@ static void motor0_knob_task(void *arg)
             int m0_det = (int)motor_control_get_detents(0);
             int m1_det = (int)motor_control_get_detents(1);
 
-            /* ── FOC-space: angles + cascade (phase-dependent, matches SET_ANGLE) ── */
-            float m0_foc_deg = a * 180.0f / (float)M_PI;
-            if (m0_foc_deg < 0.0f) m0_foc_deg += 360.0f;
-            float m1_foc_deg = motor_control_get_angle_deg(1);
-            uint16_t a0 = (uint16_t)(m0_foc_deg * 100.0f);
-            uint16_t a1 = (uint16_t)(m1_foc_deg * 100.0f);
+            /* ── User-space: angles + cascade (what the knobs and Board A
+             *    see; phase-wiring independent) ── */
+            float m0_deg = a * 180.0f / (float)M_PI;
+            if (m0_deg < 0.0f) m0_deg += 360.0f;
+            float m1_deg = motor_control_get_angle_deg(1);
+            uint16_t a0 = (uint16_t)(m0_deg * 100.0f);
+            uint16_t a1 = (uint16_t)(m1_deg * 100.0f);
 
             static int status_notch[2] = { -1, -1 };
             static int status_detents[2] = { 0, 0 };
-            int m0_notch_foc = stable_notch_index(
-                m0_foc_deg, m0_det, &status_notch[0], &status_detents[0]);
-            int m1_notch_foc = stable_notch_index(
-                m1_foc_deg, m1_det, &status_notch[1], &status_detents[1]);
+            int m0_notch = stable_notch_index(
+                m0_deg, m0_det, &status_notch[0], &status_detents[0]);
+            int m1_notch = stable_notch_index(
+                m1_deg, m1_det, &status_notch[1], &status_detents[1]);
 
-            /* ── M0→M1 cascade (uses FOC-space notches) ── */
+            /* ── M0→M1 cascade (couples user notches 1:1) ── */
             bool cascade_changed;
-            uint8_t m1_foc_out = (uint8_t)m1_notch_foc;
-            motor_cascade_update((uint8_t)m0_notch_foc, m1_foc_out, m0_det, m1_det,
-                                 &m1_foc_out, &cascade_changed);
+            uint8_t m1_out = (uint8_t)m1_notch;
+            motor_cascade_update((uint8_t)m0_notch, m1_out, m0_det, m1_det,
+                                 &m1_out, &cascade_changed);
 
             float m0_velocity_rad_s = 0.0f, m1_velocity_rad_s = 0.0f;
             motor_control_get_motion_snapshot(0, NULL, &m0_velocity_rad_s);
@@ -517,7 +528,7 @@ static void motor0_knob_task(void *arg)
                 (uint8_t)(a0 >> 8), (uint8_t)(a0 & 0xFF),
                 (uint8_t)(a1 >> 8), (uint8_t)(a1 & 0xFF),
                 (uint8_t)current_octave,
-                (uint8_t)m0_notch_foc, (uint8_t)m1_notch_foc,
+                (uint8_t)m0_notch, (uint8_t)m1_notch,
                 (uint8_t)((uint16_t)v0 >> 8), (uint8_t)v0,
                 (uint8_t)((uint16_t)v1 >> 8), (uint8_t)v1,
             };
@@ -595,17 +606,21 @@ static void motor1_disc_task(void *arg)
                                                           &commanded_torque)) {
                 torque = commanded_torque;
             } else if (mode == MOTOR_MODE_DETENT) {
+                /* User frame, like the M0 path: wheel direction and detent
+                 * numbering are independent of the phase wiring. */
+                const int8_t m1_user_sign = motor_control_user_sign(1);
                 float raw_angle = motor1.shaft_angle;
-            float angle     = raw_angle - s_angle_offset[1];
-            float velocity  = motor1.shaft_velocity;
+                float angle     = raw_angle - s_angle_offset[1];
+                float velocity  = motor1.shaft_velocity;
 
-            float a = fmodf(angle, 2.0f * (float)M_PI);
-            if (a >  (float)M_PI) a -= 2.0f * (float)M_PI;
-            if (a < -(float)M_PI) a += 2.0f * (float)M_PI;
+                float a = fmodf(motor_control_user_from_cal(1, angle),
+                                2.0f * (float)M_PI);
+                if (a >  (float)M_PI) a -= 2.0f * (float)M_PI;
+                if (a < -(float)M_PI) a += 2.0f * (float)M_PI;
 
-                torque = compute_detent_torque(
-                    a, velocity, (int)motor_control_get_detents(1), 1,
-                    NULL, NULL);
+                torque = (float)m1_user_sign * compute_detent_torque(
+                    a, (float)m1_user_sign * velocity,
+                    (int)motor_control_get_detents(1), 1, NULL, NULL);
             } else if (mode == MOTOR_MODE_END_STOP) {
                 float velocity = motor1.shaft_velocity;
                 torque = fabsf(velocity) < DISC_DEADBAND
@@ -928,6 +943,35 @@ extern "C" void app_main(void)
         'Z', [](char *) {
             motor_control_calibrate_zero();
         }, (char *)"calibrate zero");
+
+    /* Bench probe — 'A' prints the frames the phase-wire detection works in:
+     * raw sensor angle (physical), FOC angle, the user angle Board A sees,
+     * the wiring direction and the user sign.  Handy when checking a swap:
+     * with the reference wiring raw and user notches run opposite ways at the
+     * same step size. */
+    command.add(
+        'A', [](char *) {
+            for (uint8_t i = 0; i < 2; ++i) {
+                BLDCMotor *motor = (i == 0) ? &motor0 : &motor1;
+                float raw_deg = motor->sensor->getAngle() * 180.0f /
+                                (float)M_PI;
+                raw_deg = fmodf(raw_deg, 360.0f);
+                if (raw_deg < 0.0f) raw_deg += 360.0f;
+                float foc_deg = fmodf((motor->shaft_angle - s_angle_offset[i]) *
+                                      180.0f / (float)M_PI, 360.0f);
+                if (foc_deg < 0.0f) foc_deg += 360.0f;
+                float v_user = 0.0f;
+                motor_control_get_motion_snapshot(i, NULL, &v_user);
+                printf("A: M%u dir=%d sign=%+d raw=%.2f foc_cal=%.2f user=%.2f "
+                       "v_user=%+.2f det=%u\n",
+                       (unsigned)i, (int)motor->sensor_direction,
+                       (int)motor_control_user_sign(i), (double)raw_deg,
+                       (double)foc_deg,
+                       (double)motor_control_get_angle_deg(i),
+                       (double)v_user,
+                       (unsigned)motor_control_get_detents(i));
+            }
+        }, (char *)"probe frames (dir/raw/foc/user)");
 
 #if MOTOR_BOOT_SPIN_TEST
     /* ── Velocity-loop bench tuning (applies to both motors) ──
