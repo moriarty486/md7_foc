@@ -10,6 +10,10 @@ dependencies.lock
 # macOS
 .DS_Store
 
+# Local ESP32 build/flash tooling (machine-specific paths)
+.esp_toolbar_build.sh
+.esp_toolbar_cmd.sh
+
 # VS Code
 .vscode/
 
