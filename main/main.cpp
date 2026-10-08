@@ -323,6 +323,13 @@ static void motor0_knob_task(void *arg)
             vTaskDelayUntil(&last_wake, period);
             continue;
         }
+        /* Factory electrical test: park so the driver can be driven with
+         * static vectors from the diagnostic task. */
+        if (motor_control_diag_hold_active(0)) {
+            motor_control_diag_hold_ack(0);
+            vTaskDelayUntil(&last_wake, period);
+            continue;
+        }
         /* ── FOC current sensing ───────────────────────── */
         motor0.loopFOC();
         if (!sensor0.isHealthy()) {
@@ -583,6 +590,13 @@ static void motor1_disc_task(void *arg)
             vTaskDelayUntil(&last_wake, period);
             continue;
         }
+        /* Factory electrical test: park so the driver can be driven with
+         * static vectors from the diagnostic task. */
+        if (motor_control_diag_hold_active(1)) {
+            motor_control_diag_hold_ack(1);
+            vTaskDelayUntil(&last_wake, period);
+            continue;
+        }
         motor1.loopFOC();
         if (!sensor1.isHealthy()) {
             if (!sensor_faulted) {
@@ -785,10 +799,9 @@ extern "C" void app_main(void)
      *  Motor 0 — Detent knob (voltage torque mode — LOCKED)
      *
      *  Voltage control is the correct choice for haptic
-     *  detent feedback.  Current sense is deliberately
-     *  excluded to prevent accidental foc_current switching
-     *  (which would shake violently without proper PI tuning
-     *  and sensor calibration).
+     *  detent feedback — and the only option: the INA181
+     *  current-sense amplifiers are not fitted on this board,
+     *  so current-based torque modes have no feedback to use.
      * ───────────────────────────────────────────────────── */
     motor0.linkSensor(&sensor0);
     motor0.linkDriver(&driver0);

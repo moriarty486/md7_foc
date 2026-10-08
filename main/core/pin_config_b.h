@@ -24,13 +24,14 @@
 #define PIN_M1_ENCODER_SCL   5           /* CLK — SCLK (clock to sensor)   */
 #define PIN_M1_ENCODER_CSN   22          /* CSN — chip select, active low  */
 
-/* ── Motor 0 Current Sense (INA181A1, 20V/V gain, 20mΩ shunt) ── */
-#define PIN_CURRENT0_A        GPIO_NUM_36   /* ADC1_CH0 — SENSOR_VN */
-#define PIN_CURRENT0_B        GPIO_NUM_39   /* ADC1_CH3 — SENSOR_VP */
-
-/* ── Motor 1 Current Sense (INA181A1, 20V/V gain, 20mΩ shunt) ── */
-#define PIN_CURRENT1_A        GPIO_NUM_35   /* ADC1_CH7 */
-#define PIN_CURRENT1_B        GPIO_NUM_34   /* ADC1_CH6 */
+/* ── Motor current sense — NOT POPULATED ─────────────────────────
+ * The INA181A1 amplifiers and their shunts are not fitted on this board, so
+ * no firmware feature may read current (the ADC pins stay at 0 V).  The
+ * schematic reserves these nets if a future revision fits them:
+ *   M0: GPIO36 (ADC1_CH0), GPIO39 (ADC1_CH3)
+ *   M1: GPIO35 (ADC1_CH7), GPIO34 (ADC1_CH6)
+ * Motor health is checked by driving the windings and measuring rotor motion
+ * instead (motor_control_b.cpp, factory drive test). */
 
 /* ── Motor 0 PWM Outputs ────────────────────────── */
 #define PIN_PWM0_A           32

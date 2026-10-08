@@ -16,6 +16,7 @@
 #include <atomic>
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 static const char *TAG = "MOTOR_CTRL";
@@ -23,6 +24,10 @@ static const char *TAG = "MOTOR_CTRL";
 /* ── Extern references to main.cpp globals (C++ linkage) ── */
 extern BLDCMotor  motor0;
 extern BLDCMotor  motor1;
+
+/* MT6701 SSI encoders (owned by main.cpp) — read-only status in diagnostics. */
+extern MT6701SSI  sensor0;
+extern MT6701SSI  sensor1;
 
 /* ── Extern reference to main.cpp zero-point calibration ── */
 extern float s_angle_offset[2];
@@ -530,6 +535,183 @@ bool motor_control_get_motion_snapshot(uint8_t motor_idx,
         if (velocity_rad_s) *velocity_rad_s = velocity;
         return true;
     }
+}
+
+bool motor_control_get_diag(uint8_t motor_idx, uint8_t *field_status,
+                            bool *sensor_healthy, float *angle_deg,
+                            float *velocity_rad_s)
+{
+    if (motor_idx > 1) return false;
+    MT6701SSI &sensor = (motor_idx == 0) ? sensor0 : sensor1;
+    if (field_status) *field_status = sensor.getFieldStatus();
+    if (sensor_healthy) *sensor_healthy = sensor.isHealthy();
+    return motor_control_get_motion_snapshot(motor_idx, angle_deg, velocity_rad_s);
+}
+
+/* ─────────────────────────────────────────────────────────────────────
+ *  Factory drive test — per-phase winding/drive response
+ *
+ *  The INA181 phase-current amplifiers are not fitted on this board, so
+ *  resistance/inductance cannot be measured.
+ *  Instead the test verifies that every phase can produce torque: the rotor
+ *  is aligned to three stator orientations 120° (electrical) apart and each
+ *  time is given the same rotor-referenced q-axis voltage step.  A healthy
+ *  three-phase drive produces nearly identical peak speeds; a dead phase,
+ *  open winding or stuck half-bridge makes one of the three measurements
+ *  stand out (the remaining two phases carry the torque at a different
+ *  angle each time).
+ *
+ *  Requires the FOC tasks to be parked (the driver is driven directly).
+ * ───────────────────────────────────────────────────────────────────── */
+
+#define DIAG_DRIVE_MIN_MRAD   80    /* displacement floor for a live phase */
+#define DIAG_ALIGN_V        1.6f    /* d-axis voltage while aligning       */
+#define DIAG_ALIGN_MS       200
+#define DIAG_STEP_V         1.8f    /* q-axis voltage step                 */
+#define DIAG_STEP_MS        150
+#define DIAG_BRAKE_MS       40
+#define DIAG_SETTLE_MS      600     /* max wait for the rotor to stop      */
+#define DIAG_SETTLE_RAD     0.01f   /* "rotor holds still" drift / 50 ms  */
+
+static volatile bool s_diag_hold[2] = { false, false };
+static volatile bool s_diag_ack[2] = { false, false };
+
+bool motor_control_diag_hold_active(uint8_t motor_idx)
+{
+    return motor_idx < 2 && s_diag_hold[motor_idx];
+}
+
+void motor_control_diag_hold_ack(uint8_t motor_idx)
+{
+    if (motor_idx < 2) s_diag_ack[motor_idx] = true;
+}
+
+/* Park both FOC tasks so the driver can be driven from this task. */
+static bool diag_hold_begin(void)
+{
+    s_diag_ack[0] = false;
+    s_diag_ack[1] = false;
+    s_diag_hold[0] = true;
+    s_diag_hold[1] = true;
+    for (int waited = 0; waited < 200; waited += 5) {
+        if (s_diag_ack[0] && s_diag_ack[1]) return true;
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    s_diag_hold[0] = false;
+    s_diag_hold[1] = false;
+    ESP_LOGE(TAG, "DIAG drive: FOC tasks did not park (m0=%d m1=%d)",
+             (int)s_diag_ack[0], (int)s_diag_ack[1]);
+    return false;
+}
+
+static void diag_hold_end(void)
+{
+    s_diag_hold[0] = false;
+    s_diag_hold[1] = false;
+    vTaskDelay(pdMS_TO_TICKS(5));
+}
+
+static float diag_wrap_pi(float angle)
+{
+    while (angle > (float)M_PI) angle -= 2.0f * (float)M_PI;
+    while (angle < -(float)M_PI) angle += 2.0f * (float)M_PI;
+    return angle;
+}
+
+/* Angular displacement (rad) produced by one align + voltage-step cycle.
+ * Displacement integrates the torque over the step and, unlike the sensor's
+ * velocity estimate, is immune to differentiation spikes. */
+static float diag_drive_step(BLDCMotor *motor, MT6701SSI &sensor,
+                             float align_angle_rad)
+{
+    uint32_t t = (uint32_t)(esp_timer_get_time() / 1000);
+    while ((uint32_t)(esp_timer_get_time() / 1000) - t < DIAG_ALIGN_MS) {
+        motor->loopFOC();
+        motor->setPhaseVoltage(0.0f, DIAG_ALIGN_V, align_angle_rad);
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+    /* Keep aligning until the rotor holds still (50 ms angle drift). */
+    t = (uint32_t)(esp_timer_get_time() / 1000);
+    for (;;) {
+        const float a0 = sensor.getAngle();
+        motor->loopFOC();
+        motor->setPhaseVoltage(0.0f, DIAG_ALIGN_V, align_angle_rad);
+        vTaskDelay(pdMS_TO_TICKS(50));
+        motor->loopFOC();
+        motor->setPhaseVoltage(0.0f, DIAG_ALIGN_V, align_angle_rad);
+        const float drift = fabsf(diag_wrap_pi(sensor.getAngle() - a0));
+        if (drift < DIAG_SETTLE_RAD || (uint32_t)(esp_timer_get_time() / 1000) - t
+                                      >= DIAG_SETTLE_MS) {
+            break;
+        }
+    }
+
+    float disp = 0.0f;
+    float prev = sensor.getAngle();
+    const uint32_t t_step = (uint32_t)(esp_timer_get_time() / 1000);
+    while ((uint32_t)(esp_timer_get_time() / 1000) - t_step < DIAG_STEP_MS) {
+        motor->target = DIAG_STEP_V;
+        motor->loopFOC();                   /* sensor + electrical angle     */
+        motor->move();                      /* app path: applies the voltage  */
+        const float a = sensor.getAngle();
+        disp += diag_wrap_pi(a - prev);
+        prev = a;
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+
+    motor->loopFOC();
+    motor->setPhaseVoltage(0.0f, 0.0f, motor->electrical_angle);
+    vTaskDelay(pdMS_TO_TICKS(DIAG_BRAKE_MS));
+
+    return fabsf(disp);
+}
+
+bool motor_control_measure_drive(uint8_t motor_idx, uint8_t *ok_bits,
+                                 uint16_t *resp_mrad_s)
+{
+    if (motor_idx > 1) return false;
+    if (ok_bits) *ok_bits = 0;
+    if (resp_mrad_s) {
+        resp_mrad_s[0] = resp_mrad_s[1] = resp_mrad_s[2] = 0;
+    }
+
+    BLDCMotor *motor = motor_for(motor_idx);
+    if (!motor || !motor->driver) return false;
+
+    if (!diag_hold_begin()) return false;
+    motor->enable();
+    const MotionControlType ctrl_save = motor->controller;
+    motor->controller = MotionControlType::torque;
+
+    MT6701SSI &sensor = (motor_idx == 0) ? sensor0 : sensor1;
+    motor->loopFOC();
+    const float base_angle = motor->electrical_angle;
+    uint8_t bits = 0;
+    uint16_t out[3] = { 0, 0, 0 };
+    for (int k = 0; k < 3; k++) {
+        const float align = base_angle + (2.0f * (float)M_PI / 3.0f) * (float)k;
+        const float disp = diag_drive_step(motor, sensor, align);
+        if (disp > 0.0f) {
+            const float mrad = disp * 1000.0f;
+            out[k] = (mrad > 65535.0f) ? 65535 : (uint16_t)mrad;
+            if (out[k] >= DIAG_DRIVE_MIN_MRAD) bits |= (uint8_t)(1u << k);
+        }
+    }
+
+    motor->controller = ctrl_save;
+    motor->enable();
+    diag_hold_end();
+
+    ESP_LOGI(TAG, "DIAG drive M%u: disp1=%u disp2=%u disp3=%u mrad ok=0x%X",
+             (unsigned)motor_idx, (unsigned)out[0], (unsigned)out[1],
+             (unsigned)out[2], (unsigned)bits);
+    if (ok_bits) *ok_bits = bits;
+    if (resp_mrad_s) {
+        resp_mrad_s[0] = out[0];
+        resp_mrad_s[1] = out[1];
+        resp_mrad_s[2] = out[2];
+    }
+    return true;
 }
 
 static float wrap_2pi(float angle)

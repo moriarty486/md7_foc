@@ -125,6 +125,34 @@ bool motor_control_get_motion_snapshot(uint8_t motor_idx,
                                        float *angle_deg,
                                        float *velocity_rad_s);
 
+/** Factory self-test: encoder health + magnet field flags + motion snapshot.
+ *  field_status is the raw MT6701 4-bit status (bit 3 = field too strong,
+ *  bit 2 = field too weak); sensor_healthy is false after a sustained run
+ *  of invalid SSI frames.  Returns false only for an invalid motor index. */
+bool motor_control_get_diag(uint8_t motor_idx, uint8_t *field_status,
+                            bool *sensor_healthy, float *angle_deg,
+                            float *velocity_rad_s);
+
+/** Factory drive test: per-phase winding/drive response (no current sense
+ *  amplifiers are not fitted on this board, so R/L cannot be measured).
+ *
+ *  The two FOC tasks are parked for the duration (~1.2 s per motor) and the
+ *  driver is driven directly through the FOC path; the mode is untouched.
+ *  resp_mrad_s[0..2] are the peak |velocity| (mrad/s) produced by the same
+ *  q-axis voltage step after aligning the rotor to three stator
+ *  orientations 120° (electrical) apart; a live phase gives a comparable
+ *  response each time, a dead phase/winding makes one stand out.
+ *  ok_bits bit k = response k above the liveness floor.
+ *  Returns false for an invalid motor index or if the FOC tasks cannot park. */
+bool motor_control_measure_drive(uint8_t motor_idx, uint8_t *ok_bits,
+                                 uint16_t *resp_mrad_s);
+
+/** FOC-task gate used by the electrical test (called from main.cpp loops).
+ *  hold_active() is polled by the owning task; it must call hold_ack() and
+ *  keep the driver un-touched while held. */
+bool motor_control_diag_hold_active(uint8_t motor_idx);
+void motor_control_diag_hold_ack(uint8_t motor_idx);
+
 /** Emergency stop: zero torque on both motors. */
 void motor_control_estop(void);
 

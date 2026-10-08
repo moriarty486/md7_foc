@@ -25,6 +25,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include <atomic>
+#include <math.h>
 #include <string.h>
 
 static const char *TAG = "UART_COMM_B";
@@ -85,6 +86,8 @@ static const cmd_info_t s_cmd_table[] = {
     {CMD_MOTOR_ESTOP,       1},   /* CMD only — accepted before READY */
     {CMD_SET_MOTOR_VELOCITY,4},   /* CMD + motor + signed cdeg/s */
     {CMD_DJ_SPIN,           3},   /* CMD + motor + on/off — Board B owns the spin */
+    {CMD_DIAG_MOTOR,        2},   /* CMD + motor — factory encoder/motion self-test */
+    {CMD_DIAG_MOTOR_DRIVE,  2},   /* CMD + motor — factory per-phase drive response */
     {CMD_UART_TEST,         4},   /* CMD + seq_hi + seq_lo + (payload ≥ 1) — min len */
     {CMD_PING,              1},   /* CMD only */
 };
@@ -181,6 +184,58 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
         case CMD_DJ_SPIN: {
             uint8_t motor = data[0];
             motor_control_set_dj_spin(motor, data[1] != 0);
+            break;
+        }
+        case CMD_DIAG_MOTOR: {
+            /* Factory self-test readback: encoder field status + health +
+             * motion snapshot.  Read-only, safe from the UART task. */
+            uint8_t motor = data[0];
+            uint8_t field_status = 0;
+            bool healthy = false;
+            float angle_deg = 0.0f;
+            float velocity_rad_s = 0.0f;
+            bool ok = motor_control_get_diag(motor, &field_status, &healthy,
+                                             &angle_deg, &velocity_rad_s);
+            uint16_t angle_cdeg = 0;
+            int16_t velocity_cdeg_s = 0;
+            if (ok) {
+                float angle = fmodf(angle_deg, 360.0f);
+                if (angle < 0.0f) angle += 360.0f;
+                angle_cdeg = (uint16_t)(angle * 100.0f);
+                velocity_cdeg_s = (int16_t)(velocity_rad_s * 18000.0f /
+                                            (float)M_PI);
+            }
+            uint8_t resp[7] = {
+                motor,
+                (uint8_t)(field_status & 0x0F),
+                (uint8_t)(healthy ? 1 : 0),
+                (uint8_t)((angle_cdeg >> 8) & 0xFF),
+                (uint8_t)(angle_cdeg & 0xFF),
+                (uint8_t)(((uint16_t)velocity_cdeg_s >> 8) & 0xFF),
+                (uint8_t)((uint16_t)velocity_cdeg_s & 0xFF)
+            };
+            ESP_LOGI(TAG, "DIAG motor=%u status=0x%X healthy=%d angle=%.1f°",
+                     motor, field_status, (int)healthy, (double)angle_deg);
+            uart_comm_b_send_response(cmd, resp, sizeof(resp));
+            break;
+        }
+        case CMD_DIAG_MOTOR_DRIVE: {
+            /* Factory drive test: per-phase winding/drive response.
+             * Parks both FOC tasks and drives the phases (~1.2 s) — must
+             * not run concurrently with another motor command. */
+            uint8_t motor = data[0];
+            uint8_t ok_bits = 0;
+            uint16_t resp_mrad[3] = { 0, 0, 0 };
+            bool done = motor_control_measure_drive(motor, &ok_bits,
+                                                    resp_mrad);
+            uint8_t resp[8] = {
+                motor,
+                (uint8_t)(done ? ok_bits : 0),
+                (uint8_t)((resp_mrad[0] >> 8) & 0xFF), (uint8_t)(resp_mrad[0] & 0xFF),
+                (uint8_t)((resp_mrad[1] >> 8) & 0xFF), (uint8_t)(resp_mrad[1] & 0xFF),
+                (uint8_t)((resp_mrad[2] >> 8) & 0xFF), (uint8_t)(resp_mrad[2] & 0xFF)
+            };
+            uart_comm_b_send_response(cmd, resp, sizeof(resp));
             break;
         }
         case CMD_SET_MOTOR_DETENTS: {

@@ -38,6 +38,12 @@
 #define CMD_SET_MOTOR_VELOCITY  0x1E  /* + motor(1) + signed centideg/s hi,lo */
 #define CMD_DJ_SPIN            0x1F  /* A→B: + motor(1) + on(1) — Board B owns the
                                       * 33 1/3 RPM deck platter spin */
+#define CMD_DIAG_MOTOR         0x20  /* A→B: + motor(1) — factory self-test → B→A:
+                                      * motor(1) + field_status(1) + healthy(1)
+                                      * + angle_cdeg(2) + velocity_cdeg_s(2) */
+#define CMD_DIAG_MOTOR_DRIVE   0x21  /* A→B: + motor(1) — per-phase winding/drive
+                                      * response → B→A: motor(1) + ok_bits(1) +
+                                      * resp1(2) + resp2(2) + resp3(2) mrad/s */
 #define CMD_UART_TEST          0x50  /* Board A→B: + seq(2) + payload(N) — echo back as CMD_UART_TEST_ACK */
 #define CMD_UART_TEST_ACK      0x51  /* Board B→A: + seq(2) + payload(N) — test echo reply */
 #define CMD_NOTE_ON            0x30  /* + note(1) + velocity(1) */
