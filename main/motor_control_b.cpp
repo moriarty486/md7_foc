@@ -294,7 +294,7 @@ void motor_control_set_mode(uint8_t motor_idx, motor_mode_t mode)
         ESP_LOGW(TAG, "Invalid motor index: %u", motor_idx);
         return;
     }
-    if (mode > MOTOR_MODE_END_STOP) {
+    if (mode > MOTOR_MODE_FINE_DETENT) {   /* last valid motor_mode_t */
         ESP_LOGW(TAG, "Invalid mode: %u", (unsigned)mode);
         return;
     }

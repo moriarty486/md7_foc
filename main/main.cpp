@@ -80,7 +80,7 @@ static const char *TAG = "FOC";
  *  test early.  Set MOTOR_BOOT_SPIN_TEST to 0 for normal builds.
  *    20000 cdeg/s = 200 deg/s = 33 1/3 RPM
  *    MOTOR_BOOT_SPIN_MS 0 = keep spinning until commanded otherwise */
-#define MOTOR_BOOT_SPIN_TEST    1
+#define MOTOR_BOOT_SPIN_TEST    0   /* bench self-spin; 0 = normal build */
 #define MOTOR_BOOT_SPIN_CDEG_S  20000
 #define MOTOR_BOOT_SPIN_MS      0
 
@@ -101,8 +101,16 @@ static float s_sensor_offset[2] = {0.0f, 0.0f};
  *    centre     — [out] centre angle of that region (rad)
  *
  *  Returns total torque in V.                                          */
+/* Which detent model to apply.  AUTO keeps the historical rule (fine model
+ * only at very fine spacing); FINE/CLICKS force it — see motor_mode_t. */
+typedef enum {
+    DETENT_STYLE_AUTO = 0,   /* stiff spring below FINE_DETENT_THRESHOLD   */
+    DETENT_STYLE_FINE,       /* soft spring + hysteresis + click, any count */
+    DETENT_STYLE_CLICKS,     /* like FINE but with no spring at all         */
+} detent_style_t;
+
 static float compute_detent_torque(float a, float velocity, int detents,
-                                   uint8_t motor_idx,
+                                   uint8_t motor_idx, uint8_t style,
                                    int *region_raw, float *centre)
 {
     if (detents < 1) return 0.0f;
@@ -140,7 +148,11 @@ static float compute_detent_torque(float a, float velocity, int detents,
     }
 
     int raw = nearest_raw;
-    bool fine_detents = detents >= FINE_DETENT_THRESHOLD;
+    /* FINE/CLICKS always use the click model, whatever the detent count:
+     * the stiff spring law saturates into a ~15 Hz hunt once the cells get
+     * small (measured 6.5° peak-to-peak at 36 detents). */
+    bool fine_detents = (style != DETENT_STYLE_AUTO) ||
+                        detents >= FINE_DETENT_THRESHOLD;
     if (fine_detents) {
         int previous_region = active_region[motor_idx];
         raw = previous_region;
@@ -198,6 +210,19 @@ static float compute_detent_torque(float a, float velocity, int detents,
                                             : FINE_101_GAIN_V_RAD)
         : DETENT_PEAK_V / (0.5f * step_rad);
     if (gain > DETENT_GAIN_MAX) gain = DETENT_GAIN_MAX;
+
+    if (style == DETENT_STYLE_CLICKS) {
+        /* Free positioning: no spring toward the cell centre, just damping
+         * and the click pulse raised above. */
+        float torque = -KNOB_DAMPING * velocity;
+        if ((detents <= 24 || fine_detents) &&
+            now_us < click_until_us[motor_idx]) {
+            torque += click_voltage[motor_idx];
+        }
+        if (torque >  DETENT_OUTPUT_MAX_V) torque =  DETENT_OUTPUT_MAX_V;
+        if (torque < -DETENT_OUTPUT_MAX_V) torque = -DETENT_OUTPUT_MAX_V;
+        return torque;
+    }
 
     float half_step = 0.5f * step_rad;
     float saddle_start = DETENT_SADDLE_START * half_step;
@@ -364,8 +389,14 @@ static void motor0_knob_task(void *arg)
         int raw;
         float region_center;
         uint16_t m0_detents = motor_control_get_detents(0);
+        motor_mode_t m0_mode = motor_control_get_mode(0);
+        uint8_t m0_style =
+            (m0_mode == MOTOR_MODE_HAPTIC_CLICKS) ? DETENT_STYLE_CLICKS :
+            (m0_mode == MOTOR_MODE_FINE_DETENT)   ? DETENT_STYLE_FINE :
+                                                    DETENT_STYLE_AUTO;
         float detent_torque = compute_detent_torque(
-            a, detent_velocity, (int)m0_detents, 0, &raw, &region_center);
+            a, detent_velocity, (int)m0_detents, 0, m0_style,
+            &raw, &region_center);
         float step_rad = (2.0f * (float)M_PI) /
                  (float)m0_detents;
 
@@ -373,7 +404,7 @@ static void motor0_knob_task(void *arg)
         float dist_from_center = a - region_center;
         bool near_boundary = (fabsf(dist_from_center) > (step_rad * 0.5f - 0.052f));
         int8_t new_oct = current_octave;
-        if (m0_detents <= 24 && !near_boundary) {
+        if (m0_style == DETENT_STYLE_AUTO && m0_detents <= 24 && !near_boundary) {
             new_oct = (int8_t)raw;      /* CCW → +octave */
         }
 
@@ -388,7 +419,9 @@ static void motor0_knob_task(void *arg)
             } else if (motor_control_get_commanded_torque(0,
                                                           &commanded_torque)) {
                 torque = commanded_torque;      /* already FOC (set at the API) */
-            } else if (motor_control_get_mode(0) == MOTOR_MODE_DETENT) {
+            } else if (motor_control_get_mode(0) == MOTOR_MODE_DETENT ||
+                       motor_control_get_mode(0) == MOTOR_MODE_HAPTIC_CLICKS ||
+                       motor_control_get_mode(0) == MOTOR_MODE_FINE_DETENT) {
                 /* The detent law works in the user frame; the actuator wants
                  * FOC — reflect (no-op on the reference wiring). */
                 torque = (float)m0_user_sign * detent_torque;
@@ -634,7 +667,8 @@ static void motor1_disc_task(void *arg)
 
                 torque = (float)m1_user_sign * compute_detent_torque(
                     a, (float)m1_user_sign * velocity,
-                    (int)motor_control_get_detents(1), 1, NULL, NULL);
+                    (int)motor_control_get_detents(1), 1,
+                    DETENT_STYLE_AUTO, NULL, NULL);
             } else if (mode == MOTOR_MODE_END_STOP) {
                 float velocity = motor1.shaft_velocity;
                 torque = fabsf(velocity) < DISC_DEADBAND

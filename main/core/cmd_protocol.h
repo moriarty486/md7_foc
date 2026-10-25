@@ -70,7 +70,14 @@ typedef enum {
     MOTOR_MODE_DETENT = 0,
     MOTOR_MODE_FREE_SPIN,
     MOTOR_MODE_SPRING_RETURN,
-    MOTOR_MODE_END_STOP
+    MOTOR_MODE_END_STOP,
+    /* Click landmarks without a positioning spring: the knob turns freely
+     * and rests wherever it is left, but ticks once per detent. */
+    MOTOR_MODE_HAPTIC_CLICKS,
+    /* Detents with the soft "fine spacing" spring + click model at any
+     * count.  The stiff spring law hunts once the cells get small, so a
+     * mid-count knob (e.g. 36) needs the fine model to sit still. */
+    MOTOR_MODE_FINE_DETENT
 } motor_mode_t;
 
 typedef enum {
