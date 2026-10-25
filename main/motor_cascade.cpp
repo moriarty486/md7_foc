@@ -37,10 +37,9 @@ static bool    s_m0_held = false;
 static int64_t s_m0_rearm_us = 0;
 static int64_t s_m0_still_since_us = 0;  /* last time M0's notch moved */
 
-/* Steps that arrived while M0 was still travelling: they are applied on
- * arrival instead of racing the target (which made M0 jump on catch-up). */
-static int     s_pending_steps = 0;
-static int     s_pending_dir   = 1;
+/* Set when the cascade is (re)enabled: force M0 onto the mapped notch so the
+ * chain starts aligned no matter where the discs were left. */
+static bool    s_align_pending = false;
 
 static void report_hold(bool held)
 {
@@ -59,6 +58,8 @@ bool motor_cascade_m0_held(void) { return s_m0_held; }
 static int64_t s_m0_settle_until_us = 0;
 static bool    s_scrubbing = false;
 static int     s_scrub_m1_target = -1;
+static int     s_scrub_acc = 0;    /* detents the hand asked M1 to move */
+static int     s_scrub_base = 0;   /* M1 notch when the gesture began */
 static int64_t s_scrub_deadline_us = 0;
 static int64_t s_scrub_quiet_at_us = 0;  /* M1 has to sit still this long */
 
@@ -80,8 +81,7 @@ void motor_cascade_init(void)
     s_m0_held = false;
     s_m0_rearm_us = 0;
     s_m0_still_since_us = 0;
-    s_pending_steps = 0;
-    s_pending_dir = 1;
+    s_align_pending = true;
     s_scrubbing = false;
     s_scrub_m1_target = -1;
     s_scrub_deadline_us = 0;
@@ -97,7 +97,7 @@ void motor_cascade_set_active(bool active)
         s_cmd_m0 = -1;
         s_m0_move_us = 0;
         s_m0_still_since_us = 0;
-        s_pending_steps = 0;
+        s_align_pending = true;
         s_m0_held = false;
         s_scrubbing = false;
         s_scrub_m1_target = -1;
@@ -132,46 +132,37 @@ void motor_cascade_update(uint8_t  m0_notch,
     bool m1_moved = s_prev_m1 >= 0 && m1_notch != (uint8_t)s_prev_m1;
 
     /* A grip ends as soon as the disc MOVES: either the hand is turning it
-     * (scrub) or the motor won the push.  Waiting for the notch to reach the
-     * old forward target instead meant a reverse nudge never released the
-     * hold, so the loop stayed muted for the whole 10 s cap. */
+     * (scrub) or the motor won the push. */
     bool was_held = s_m0_held;
     if (was_held && m0_moved) {
         s_m0_held = false;
         report_hold(false);
     }
 
+    bool arrived = false;
     if (m0_moved && s_cascade_moved_m0 && (int)m0_notch == s_cmd_m0) {
-        /* M0 arrived exactly where this module sent it: drop the hold,
-         * restore the detent feel, and let the next step base off the real
-         * notch.  Any other notch is the hand, even mid-move. */
+        /* The disc reached the notch we sent it to: drop the wait and give it
+         * back to the detent law so the hand can take it again. */
+        arrived = true;
         s_cascade_moved_m0 = false;
         s_cmd_m0 = -1;
         s_m0_still_since_us = 0;
         s_m0_settle_until_us = now_us + M0_SETTLE_US;
         motor_control_set_mode(0, MOTOR_MODE_DETENT);
-
-        if (s_pending_steps > 0) {
-            /* Beats that arrived while M0 was travelling: walk them out now,
-             * one detent per step, instead of jumping straight to the total. */
-            int new_m0 = ((int)m0_notch + s_pending_dir * s_pending_steps) % m0_det;
-            if (new_m0 < 0) new_m0 += m0_det;
-            s_pending_steps = 0;
-            motor_control_set_target_angle(
-                0, (uint16_t)((float)new_m0 * m0_step * 100.0f));
-            s_cascade_moved_m0 = true;
-            s_cmd_m0 = new_m0;
-            s_m0_move_us = now_us;
-            s_m0_still_since_us = now_us;
-            ESP_LOGI(TAG, "M1→M0 queued step  M0→%d°", new_m0 * (int)m0_step);
-        }
     } else if (m0_moved &&
                (was_held || !s_cascade_moved_m0) &&
                now_us >= s_m0_settle_until_us) {
         /* Hand turn on M0 → scrub: move M1 exactly one detent the same way.
          * Board A derives its step from M1's notch, so the loop follows. */
         int dir = notch_dir(s_prev_m0, m0_notch, m0_det);
-        int target = ((int)m1_notch + dir + m1_det) % m1_det;
+        /* Accumulate from the notch M1 had when the gesture started: a fast
+         * hand turn must not lose steps, and re-basing on a disc that is
+         * still travelling would count the same detent twice. */
+        if (s_scrub_acc == 0) s_scrub_base = (int)m1_notch;
+        s_scrub_acc += dir;
+        if (s_scrub_acc > 8)  s_scrub_acc = 8;
+        if (s_scrub_acc < -8) s_scrub_acc = -8;
+        int target = ((s_scrub_base + s_scrub_acc) % m1_det + m1_det) % m1_det;
         motor_control_set_target_angle(
             1, (uint16_t)((float)target * m1_step * 100.0f));
         s_scrubbing = true;
@@ -180,16 +171,12 @@ void motor_cascade_update(uint8_t  m0_notch,
         s_scrub_deadline_us = now_us + SCRUB_TIMEOUT_US;
         s_cmd_m0 = -1;      /* follow resumes from where the hand left M0 */
         s_cascade_moved_m0 = false;   /* nothing pending: never re-arm -1 */
-        s_pending_steps = 0;
         s_m0_settle_until_us = now_us + M0_SETTLE_US;
         ESP_LOGI(TAG, "M0 scrub %d→%d  M1→%d", s_prev_m0, m0_notch, target);
     }
 
     /* ── Is the hand on M0? ──
-     * A commanded step whose notch has not moved for HOLD_DETECT_US says yes.
-     * Timing from the command itself cannot work: while the disc is blocked
-     * the beat keeps re-commanding, which would restart that clock every time
-     * and the hold would never be seen. */
+     * A commanded step whose notch has not moved for HOLD_DETECT_US says yes. */
     if (s_cascade_moved_m0 && s_cmd_m0 >= 0 && (int)m0_notch != s_cmd_m0) {
         if (m0_moved) s_m0_still_since_us = now_us;          /* it is travelling */
         if (s_m0_still_since_us == 0) s_m0_still_since_us = now_us;
@@ -210,8 +197,7 @@ void motor_cascade_update(uint8_t  m0_notch,
                 report_hold(false);
             } else if ((now_us - s_m0_rearm_us) > HOLD_REARM_US) {
                 /* Keep pushing: the beat would have, and this is what makes
-                 * the knob resist the hand.  The grab cooldown must not block
-                 * it, or the motor gives up and the knob goes slack. */
+                 * the knob resist the hand. */
                 s_m0_rearm_us = now_us;
                 motor_control_m0_clear_grab_cooldown();
                 motor_control_set_target_angle(
@@ -225,58 +211,60 @@ void motor_cascade_update(uint8_t  m0_notch,
 
     if (!s_m0_held && s_cascade_moved_m0 &&
         (now_us - s_m0_move_us) > 5000000) {
-        /* Nothing arrived and nobody is holding: stop waiting forever so the
-         * next beat is not swallowed. */
+        /* Nothing arrived and nobody is holding: stop waiting forever. */
         s_cascade_moved_m0 = false;
         s_cmd_m0 = -1;
-        s_pending_steps = 0;
         motor_control_set_mode(0, MOTOR_MODE_DETENT);
         ESP_LOGW(TAG, "M0 step never landed — resyncing");
     }
 
-    if (m1_moved) {
-        if (s_scrubbing) {
-            /* M1 moving (or settling) because M0 was scrubbed: not a reason
-             * to move M0.  Wait until it has sat on the target for a moment
-             * so overshoot chatter cannot leak through as a cascade step. */
-            if ((int)m1_notch == s_scrub_m1_target) {
-                if (s_scrub_quiet_at_us == 0) {
-                    s_scrub_quiet_at_us = now_us + 200000;
-                } else if (now_us >= s_scrub_quiet_at_us) {
-                    s_scrubbing = false;
-                    s_scrub_m1_target = -1;
-                }
-            } else {
-                s_scrub_quiet_at_us = 0;
-            }
-            if (now_us > s_scrub_deadline_us) {
+    /* M1 settling after a scrub is our own doing, not a cascade step. */
+    if (m1_moved && s_scrubbing) {
+        if ((int)m1_notch == s_scrub_m1_target) {
+            if (s_scrub_quiet_at_us == 0) {
+                s_scrub_quiet_at_us = now_us + 200000;
+            } else if (now_us >= s_scrub_quiet_at_us) {
                 s_scrubbing = false;
                 s_scrub_m1_target = -1;
+                s_scrub_acc = 0;
             }
-        } else if (s_m0_held) {
-            /* Following is suspended while the hand holds M0. */
-        } else if (s_cascade_moved_m0) {
-            /* M0 is still travelling to the last step.  Remember this one and
-             * apply it when the disc arrives: re-basing on the pending target
-             * made M0 sprint several detents the moment it was let go. */
-            if (s_pending_steps < 4) s_pending_steps++;
-            s_pending_dir = notch_dir(s_prev_m1, m1_notch, m1_det);
-            ESP_LOGI(TAG, "M1→M0 queued (%d)", s_pending_steps);
         } else {
-            int dir = notch_dir(s_prev_m1, m1_notch, m1_det);
-            /* Nothing outstanding, so step from where the disc really is. */
-            int new_m0 = (int)m0_notch + dir;
-            while (new_m0 < 0) new_m0 += m0_det;
-            new_m0 %= m0_det;
+            s_scrub_quiet_at_us = 0;
+        }
+        if (now_us > s_scrub_deadline_us) {
+            s_scrubbing = false;
+            s_scrub_m1_target = -1;
+            s_scrub_acc = 0;
+        }
+    }
+
+    /* ── Rigid link ──
+     * M0 is the bar head: after k steps it must sit on notch k % m0_det while
+     * M1 sits on k % m1_det.  The target is therefore derived from M1's
+     * ABSOLUTE notch, not from counting edges — a fast spin can no longer
+     * lose the chain, the disc simply chases the mapped notch and locks on
+     * when it stops.  Only one move is in flight at a time so a re-target
+     * never interrupts a move before it crosses a detent (which is what made
+     * the old edge-counting version look like it had "given up"). */
+    if (!s_scrubbing && !s_m0_held && !s_cascade_moved_m0 &&
+        (m1_moved || arrived || s_align_pending)) {
+        s_align_pending = false;
+        int target;
+        if (m0_det > 0 && m1_det % m0_det == 0) {
+            target = (int)m1_notch % m0_det;
+        } else {
+            target = ((int)m0_notch + notch_dir(s_prev_m1, m1_notch, m1_det)
+                      + m0_det) % m0_det;
+        }
+        if (target != (int)m0_notch) {
             motor_control_set_target_angle(
-                0, (uint16_t)((float)new_m0 * m0_step * 100.0f));
+                0, (uint16_t)((float)target * m0_step * 100.0f));
             s_cascade_moved_m0 = true;
-            s_cmd_m0 = new_m0;
+            s_cmd_m0 = target;
             s_m0_move_us = now_us;
             s_m0_still_since_us = now_us;
-            s_pending_steps = 0;
-            ESP_LOGI(TAG, "M1→M0 step %d→%d  M0→%d°",
-                     s_prev_m1, m1_notch, new_m0 * (int)m0_step);
+            ESP_LOGI(TAG, "link M1=%d → M0=%d (%d°)",
+                     m1_notch, target, target * (int)m0_step);
         }
     }
 
