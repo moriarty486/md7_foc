@@ -185,6 +185,10 @@ void motor_control_release_to_detent(uint8_t motor_idx);
  *  finger can still overcome. */
 void motor_control_beat_advance(uint8_t motor_idx);
 
+/** Call from the main loop: releases a beat spring-hold after the disc has
+ *  had time to settle (~300 ms), restoring normal detent feel. */
+void motor_control_beat_hold_poll(void);
+
 /** Get the current motor mode for a motor. */
 motor_mode_t motor_control_get_mode(uint8_t motor_idx);
 
@@ -196,6 +200,11 @@ bool motor_control_get_commanded_torque(uint8_t motor_idx, float *voltage);
 
 /** True after an emergency stop until an explicit mode command. */
 bool motor_control_is_estopped(uint8_t motor_idx);
+
+/** Clear the post-grab command cooldown (the looper keeps M0 driven on
+ *  purpose, so a hand on the knob must still be fought). */
+void motor_control_m0_clear_grab_cooldown(void);
+
 
 /** Zero-point calibration offset per motor (rad, from main.cpp). */
 extern float s_angle_offset[2];

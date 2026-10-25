@@ -5,6 +5,7 @@
  * owns and mutates its BLDCMotor and associated control state.
  */
 #include "motor_control_b.h"
+#include "motor_cascade.h"
 #include "hw/mt6701_ssi.h"
 #include "esp_simplefoc.h"
 #include "esp_timer.h"
@@ -75,7 +76,6 @@ typedef struct {
 typedef enum {
     POSITION_SOURCE_TRACK,
     POSITION_SOURCE_SNAP,
-    POSITION_SOURCE_BEAT,
     POSITION_SOURCE_SPRING_RETURN,
     POSITION_SOURCE_OVERRIDE,
     POSITION_SOURCE_DELTA,
@@ -1052,19 +1052,7 @@ void motor_control_process_commands(uint8_t motor_idx)
                 s_position_source[motor_idx] == POSITION_SOURCE_SNAP &&
                 !s_snap_group_validated[motor_idx].load(
                     std::memory_order_acquire)) break;
-            /* One detent forward as the user sees it: +1 user notch means
-             * sign·step in the calibrated frame, and the kick must shove the
-             * same way (it is applied as a raw FOC voltage). */
-            int8_t sign = motor_control_user_sign(motor_idx);
-            uint16_t detents = motor_control_get_detents(motor_idx);
-            float step = 2.0f * (float)M_PI / (float)detents;
-            float current_cal = wrap_2pi(motor->shaft_angle -
-                                         s_angle_offset[motor_idx]);
-            float nearest = roundf(current_cal / step);
-            float next = wrap_2pi((nearest + (float)sign) * step);
-            arm_position_calibrated_owned(motor_idx, next, 300,
-                                          POSITION_SOURCE_BEAT,
-                                          (float)sign * 0.25f * 4.5f, 15);
+            motor_control_beat_advance(motor_idx);
             break;
         }
         case MOTOR_CMD_OVERRIDE_POSITION:
@@ -1386,6 +1374,13 @@ bool motor_control_get_commanded_torque(uint8_t motor_idx, float *voltage)
     return true;
 }
 
+/* True while the user is holding M0 (the grab detector fired recently).
+ * The cascade uses it to stop driving M0 and to read its motion as scrubbing. */
+void motor_control_m0_clear_grab_cooldown(void)
+{
+    s_m0_override_ts = 0;
+}
+
 bool motor_control_is_estopped(uint8_t motor_idx)
 {
     return motor_idx <= 1 && s_estopped[motor_idx];
@@ -1625,11 +1620,57 @@ void motor_control_release_to_detent(uint8_t motor_idx)
 
 /* ─────────────────────────────────────────────────
  *  Beat advance (deterministic one-detent step for looper beat sync)
+ *
+ * v0.61: SET_ANGLE one notch ahead of the nearest centre, a short stiction
+ * kick, and a timed release back to the detent.  The cascade moves M0 with
+ * the same SET_ANGLE call, so both knobs move (and feel) alike.
  * ───────────────────────────────────────────────── */
+static int64_t s_beat_hold_release_at[2] = { 0, 0 };
+
 void motor_control_beat_advance(uint8_t motor_idx)
 {
     if (motor_idx > 1) return;
-    motor_command_t command = {};
-    command.type = MOTOR_CMD_BEAT_ADVANCE;
-    queue_command(motor_idx, &command);
+    /* While the hand holds M0 the loop is paused, so the step must not run
+     * either (Board C is stopped too; this is the local guarantee). */
+    if (motor_idx == 1 && motor_cascade_m0_held()) return;
+    uint16_t detents = motor_control_get_detents(motor_idx);
+    if (detents < 1) return;
+
+    BLDCMotor *m = motor_for(motor_idx);
+    float step   = (2.0f * (float)M_PI) / (float)detents;
+    float cal = fmodf(m->shaft_angle - s_angle_offset[motor_idx],
+                      2.0f * (float)M_PI);
+    if (cal < 0.0f) cal += 2.0f * (float)M_PI;
+
+    /* One notch ahead of the NEAREST centre (roundf, not floorf: friction
+     * stops the disc a hair behind the centre, and floorf would then pick the
+     * centre it is already at — zero spring error, zero movement). */
+    float k    = roundf(cal / step);
+    float next = (k + 1.0f) * step;
+    if (next >= 2.0f * (float)M_PI - 0.25f * step) next -= 2.0f * (float)M_PI;
+    if (next < 0.0f) next += 2.0f * (float)M_PI;
+
+    motor_control_set_target_angle(
+        motor_idx, (uint16_t)(next * 18000.0f / (float)M_PI));
+
+    /* Kick to break stiction: the spring alone can stall on the heavier disc.
+     * 25% for 15 ms is just enough to cross the midpoint. */
+    s_haptic_pulse_voltage[motor_idx] = 0.25f * 4.5f;
+    s_haptic_pulse_until[motor_idx]   = esp_timer_get_time() + 15000;
+
+    /* Timed release: during PLAY the next beat re-arms the hold, so this only
+     * fires in PAUSE/EDIT, where the detent feel has to come back. */
+    s_beat_hold_release_at[motor_idx] = esp_timer_get_time() + 300000;
+}
+
+void motor_control_beat_hold_poll(void)
+{
+    int64_t now = esp_timer_get_time();
+    for (int i = 0; i < 2; i++) {
+        if (s_beat_hold_release_at[i] != 0 && now >= s_beat_hold_release_at[i]) {
+            s_beat_hold_release_at[i] = 0;
+            if (!motor_control_position_is_active((uint8_t)i)) continue;
+            motor_control_release_to_detent((uint8_t)i);
+        }
+    }
 }

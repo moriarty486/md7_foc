@@ -82,7 +82,7 @@ static const cmd_info_t s_cmd_table[] = {
     {CMD_CALIBRATE_ZERO,    1},   /* CMD only */
     {CMD_SNAP_TO_ZERO,      2},   /* CMD + motor_mask */
     {CMD_BEAT_PULSE,        3},   /* CMD + step + velocity — haptic beat */
-    {CMD_LOOPER_CASCADE,    2},   /* CMD + enable (0/1) */
+    {CMD_LOOPER_CASCADE,    2},   /* CMD + enable (0/1) + optional rolling */
     {CMD_MOTOR_ESTOP,       1},   /* CMD only — accepted before READY */
     {CMD_SET_MOTOR_VELOCITY,4},   /* CMD + motor + signed cdeg/s */
     {CMD_DJ_SPIN,           3},   /* CMD + motor + on/off — Board B owns the spin */

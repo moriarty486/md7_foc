@@ -1,9 +1,10 @@
 /*
  * motor_cascade.h — M0→M1 bidirectional cascade for Drum Looper mode
  *
- * When M0 (4-detent beat knob) wraps around, M1 (16-detent step knob)
- * is nudged one step forward/backward.  This creates a clock-like
- * coupling: M0 is the fast "second hand", M1 is the slow "minute hand".
+ * M0 (4-detent bar knob) follows M1 (16-detent step knob) one way: every M1
+ * detent moves M0 one detent via SET_ANGLE, so M0 makes one turn per bar
+ * while M1 makes one turn per 4 bars.  Turning M0 by hand never moves M1 —
+ * M1 is the authority (beat or hand).
  *
  * Only active in looper mode — disable for free play / other modes.
  */
@@ -21,6 +22,9 @@ void motor_cascade_init(void);
 
 /** Enable / disable the cascade (on in looper, off elsewhere). */
 void motor_cascade_set_active(bool active);
+
+/** True while the hand is holding M0 (a commanded step has not arrived). */
+bool motor_cascade_m0_held(void);
 
 /** Returns true if cascade is currently active. */
 bool motor_cascade_is_active(void);

@@ -473,7 +473,8 @@ static void motor0_knob_task(void *arg)
                         s_m0_override_ts = esp_timer_get_time();
                         s_m0_position_err_ms = 0;
                         motor_control_manual_override_to_detent(0);
-                        /* Notify Board A */
+                        /* Notify Board A (the hold edges below do the
+                         * pause/resume; this keeps Free Play's sticky flag). */
                         uint8_t data[1] = { 0 };  /* motor 0 */
                         uart_comm_b_send_command(CMD_MANUAL_OVERRIDE, data, 1);
 
@@ -520,6 +521,9 @@ static void motor0_knob_task(void *arg)
                          (double)det_deg);
             }
         }
+
+        /* Release any beat spring-hold after it has settled */
+        motor_control_beat_hold_poll();
 
         /* ── Periodic status packet: both angles + octave every 5ms ─── */
         static uint32_t s_last_status_ms = 0;
