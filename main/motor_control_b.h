@@ -95,6 +95,24 @@ float motor_control_apply_polarity(uint8_t motor_idx, float coordinate_voltage);
 /** Set detent count for haptic notch spacing. */
 void motor_control_set_detents(uint8_t motor_idx, uint16_t detents);
 
+/* Soft ends for a knob, in centidegrees.  Outside [lo, hi] the knob is
+ * sprung back onto the limit, so it cannot be pushed past either end.
+ * lo >= hi disables. */
+void motor_control_set_limits(uint8_t motor_idx, uint16_t lo_cd, uint16_t hi_cd);
+
+/* True when the knob is outside its limits; writes the clamped angle so the
+ * caller never reports the far end of the scale. */
+bool motor_control_limits_clamp(uint8_t motor_idx, float *angle_deg);
+
+/* Forget the unwrapped position — call when something else moves the disc
+ * (a commanded move), so it re-bases instead of reading as a huge excursion. */
+void motor_control_limits_reset(uint8_t motor_idx);
+
+/* Detent law helper: true when the knob is outside its limits, with the
+ * spring torque to use instead of the detent torque. */
+bool motor_control_limits_torque(uint8_t motor_idx, float user_angle_rad,
+                                 float user_velocity_rad_s, float *torque);
+
 /** Temporarily override motor target angle (bypasses detent).
  *  Motor switches to angle control for duration_ms, then reverts.
  *  duration_ms=0 means hold until motor_control_override_clear(). */

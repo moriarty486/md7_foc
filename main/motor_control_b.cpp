@@ -54,6 +54,7 @@ typedef enum {
     MOTOR_CMD_CLEAR_POSITION,
     MOTOR_CMD_MOVE_DELTA,
     MOTOR_CMD_CAPTURE_ZERO,
+    MOTOR_CMD_SET_LIMITS,
     MOTOR_CMD_ESTOP,
 } motor_command_type_t;
 
@@ -62,6 +63,7 @@ typedef struct {
     motor_mode_t mode;
     int8_t signed_value;
     uint16_t value_u16;
+    uint16_t value_u16b;   /* second stage: e.g. the upper limit */
     uint32_t duration_ms;
     float value_float;
     /* Velocity-loop gains; NAN means "leave unchanged". */
@@ -188,6 +190,29 @@ static TaskHandle_t s_position_notify_task[2] = { NULL, NULL };
 static int64_t s_position_kick_until[2] = { 0, 0 };
 static float s_position_kick_voltage[2] = { 0.0f, 0.0f };
 static bool s_commanded_torque_active[2] = { false, false };
+
+/* ── Soft ends for a knob ───────────────────────
+ * Board A only says where the ends are; the spring that stops the knob is
+ * computed here, at 1 kHz, on an *unwrapped* position.  That is the only
+ * place the direction past the 0/360 seam is unambiguous: with a plain angle
+ * there is no way to tell "just past full" from "just below zero". */
+/* Stiff enough to beat the detent law: its spring peaks at 1.1 V, so a couple
+ * of degrees past the limit has to be well above that or the knob simply
+ * pushes through the wall. */
+#define LIMIT_KP_V_RAD      45.0f   /* push-back per radian past the end   */
+/* Heavily damped on purpose: a stiff, lightly damped wall flings the knob
+ * back through the end detent and it gets captured a whole detent short
+ * (which read as 99 % at full volume). */
+#define LIMIT_KD_V_RAD_S     1.20f
+#define LIMIT_MAX_V          3.00f
+#define LIMIT_POS_RAD       (2.0f * (float)M_PI)
+
+static uint16_t s_limit_lo_cd[2]  = { 0, 0 };
+static uint16_t s_limit_hi_cd[2]  = { 0, 0 };
+static bool     s_limit_on[2]     = { false, false };
+static float    s_limit_pos_rad[2] = { 0.0f, 0.0f };  /* unwrapped position */
+static float    s_limit_prev[2]    = { 0.0f, 0.0f };
+static bool     s_limit_valid[2]   = { false, false };
 static float s_commanded_torque_voltage[2] = { 0.0f, 0.0f };
 static bool s_velocity_active[2] = { false, false };
 static float s_velocity_target_rad_s[2] = { 0.0f, 0.0f };
@@ -442,6 +467,113 @@ void motor_control_set_detents(uint8_t motor_idx, uint16_t detents)
     command.type = MOTOR_CMD_SET_DETENTS;
     command.value_u16 = detents;
     queue_command(motor_idx, &command);
+}
+
+void motor_control_set_limits(uint8_t motor_idx, uint16_t lo_cd, uint16_t hi_cd)
+{
+    if (motor_idx > 1) return;
+    /* Board A re-asserts the ends periodically (so a reboot here recovers),
+     * so only log when something actually changes. */
+    bool changed = s_limit_on[motor_idx] || lo_cd != s_limit_lo_cd[motor_idx] ||
+                   hi_cd != s_limit_hi_cd[motor_idx];
+
+    if (lo_cd >= hi_cd || hi_cd > 36000) {
+        s_limit_on[motor_idx] = false;
+        if (changed) ESP_LOGI(TAG, "Motor %u limits off", motor_idx);
+        return;
+    }
+    s_limit_lo_cd[motor_idx] = lo_cd;
+    s_limit_hi_cd[motor_idx] = hi_cd;
+    s_limit_on[motor_idx]    = true;
+    if (changed) {
+        s_limit_valid[motor_idx] = false;   /* re-base on the next sample */
+        ESP_LOGI(TAG, "Motor %u limits %u.%02u° .. %u.%02u°", motor_idx,
+                 (unsigned)(lo_cd / 100), (unsigned)(lo_cd % 100),
+                 (unsigned)(hi_cd / 100), (unsigned)(hi_cd % 100));
+    }
+}
+
+/* Report the limited position: a knob held against an end must not read as
+ * the far end of the scale.  The unwrapped position says which side it is on,
+ * which a plain angle cannot (359° is either "just below 0" or "just above
+ * 356"). */
+bool motor_control_limits_clamp(uint8_t motor_idx, float *angle_deg)
+{
+    if (motor_idx > 1 || !angle_deg) return false;
+    if (!s_limit_on[motor_idx] || !s_limit_valid[motor_idx]) return false;
+
+    float pos_deg = s_limit_pos_rad[motor_idx] * 180.0f / (float)M_PI;
+    float lo = (float)s_limit_lo_cd[motor_idx] / 100.0f;
+    float hi = (float)s_limit_hi_cd[motor_idx] / 100.0f;
+
+    if (pos_deg > hi)      { *angle_deg = hi; return true; }
+    if (pos_deg < lo)      { *angle_deg = lo; return true; }
+    return false;
+}
+
+void motor_control_limits_reset(uint8_t motor_idx)
+{
+    if (motor_idx > 1) return;
+    s_limit_valid[motor_idx] = false;
+}
+
+/* Called from the detent law, once per control cycle.  Returns true and the
+ * spring torque when the knob is outside its limits; false when it is free. */
+bool motor_control_limits_torque(uint8_t motor_idx, float user_angle_rad,
+                                 float user_velocity_rad_s, float *torque)
+{
+    if (motor_idx > 1 || !s_limit_on[motor_idx]) return false;
+
+    /* The detent law hands us an angle wrapped to ±π, so 356° arrives as
+     * -3.5°.  Everything below works in one turn [0, 2π) or a plain angle
+     * would land on the wrong side of the limits. */
+    float turn = user_angle_rad;
+    while (turn < 0.0f)             turn += LIMIT_POS_RAD;
+    while (turn >= LIMIT_POS_RAD)   turn -= LIMIT_POS_RAD;
+
+    float lo_rad = (float)s_limit_lo_cd[motor_idx] * ((float)M_PI / 18000.0f);
+    float hi_rad = (float)s_limit_hi_cd[motor_idx] * ((float)M_PI / 18000.0f);
+
+    if (!s_limit_valid[motor_idx]) {
+        /* First sample after a commanded move: the same physical position has
+         * infinitely many unwrapped values, so take the one nearest the
+         * allowed range.  359.8° is 0.2° below a 0° end, not 3.8° above a
+         * 356° one, and picking wrong would drive the knob to the far end. */
+        float best = turn, best_dist = 1e9f;
+        for (int k = -1; k <= 1; k++) {
+            float cand = turn + (float)k * LIMIT_POS_RAD;
+            float d = (cand < lo_rad) ? (lo_rad - cand)
+                    : (cand > hi_rad) ? (cand - hi_rad) : 0.0f;
+            if (d < best_dist) { best_dist = d; best = cand; }
+        }
+        s_limit_prev[motor_idx]    = user_angle_rad;
+        s_limit_pos_rad[motor_idx] = best;
+        s_limit_valid[motor_idx]   = true;
+    } else {
+        float d = user_angle_rad - s_limit_prev[motor_idx];
+        while (d >  (float)M_PI) d -= LIMIT_POS_RAD;
+        while (d < -(float)M_PI) d += LIMIT_POS_RAD;
+        s_limit_pos_rad[motor_idx] += d;
+        s_limit_prev[motor_idx]     = user_angle_rad;
+    }
+
+    float pos = s_limit_pos_rad[motor_idx];
+
+    if (pos >= lo_rad && pos <= hi_rad) {
+        /* Inside: re-base to the canonical angle, so turning the knob round
+         * several times cannot accumulate into a false excursion.  `turn` is
+         * already normalised into [0, 2π). */
+        s_limit_pos_rad[motor_idx] = turn;
+        return false;
+    }
+
+    float err = (pos > hi_rad) ? (hi_rad - pos)
+                               : (lo_rad - pos);        /* toward the limit */
+    float t = LIMIT_KP_V_RAD * err - LIMIT_KD_V_RAD_S * user_velocity_rad_s;
+    if (t >  LIMIT_MAX_V) t =  LIMIT_MAX_V;
+    if (t < -LIMIT_MAX_V) t = -LIMIT_MAX_V;
+    if (torque) *torque = t;
+    return true;
 }
 
 uint16_t motor_control_get_detents(uint8_t motor_idx)
@@ -850,6 +982,10 @@ static void arm_position_user_owned(uint8_t motor_idx, float target_user,
                                     float kick_voltage, uint32_t kick_ms,
                                     TaskHandle_t notify_task = NULL)
 {
+    /* A commanded move is not a turn: the limit tracker must re-base, or the
+     * travel across the scale would read as one huge excursion past an end. */
+    motor_control_limits_reset(motor_idx);
+
     arm_position_calibrated_owned(
         motor_idx, wrap_2pi(motor_control_user_from_cal(motor_idx, target_user)),
         duration_ms, source, kick_voltage, kick_ms, notify_task);
@@ -1006,6 +1142,10 @@ void motor_control_process_commands(uint8_t motor_idx)
                 (float)command.signed_value * 0.045f;
             s_haptic_pulse_until[motor_idx] = esp_timer_get_time() +
                 (int64_t)command.duration_ms * 1000;
+            break;
+        case MOTOR_CMD_SET_LIMITS:
+            motor_control_set_limits(motor_idx, command.value_u16,
+                                     command.value_u16b);
             break;
         case MOTOR_CMD_SET_DETENTS:
             s_detents[motor_idx].store(command.value_u16,

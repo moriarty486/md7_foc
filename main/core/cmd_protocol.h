@@ -41,6 +41,10 @@
 #define CMD_DIAG_MOTOR         0x20  /* A→B: + motor(1) — factory self-test → B→A:
                                       * motor(1) + field_status(1) + healthy(1)
                                       * + angle_cdeg(2) + velocity_cdeg_s(2) */
+#define CMD_SET_MOTOR_LIMITS   0x22  /* A→B: + motor(1) + lo_cdeg(2 BE) + hi_cdeg(2 BE)
+                                      *  Soft ends for a knob: outside [lo,hi] Board B
+                                      *  springs the disc back, so the knob cannot be
+                                      *  pushed past them.  lo == hi disables. */
 #define CMD_DIAG_MOTOR_DRIVE   0x21  /* A→B: + motor(1) — per-phase winding/drive
                                       * response → B→A: motor(1) + ok_bits(1) +
                                       * resp1(2) + resp2(2) + resp3(2) mrad/s */

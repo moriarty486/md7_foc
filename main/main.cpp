@@ -538,6 +538,10 @@ static void motor0_knob_task(void *arg)
             float m0_deg = a * 180.0f / (float)M_PI;
             if (m0_deg < 0.0f) m0_deg += 360.0f;
             float m1_deg = motor_control_get_angle_deg(1);
+            /* Held against an end?  Report the limit, not the overshoot: the
+             * notch is derived from this, so a knob at 0 % would otherwise
+             * read 100 % through the shared 0/360 seam. */
+            motor_control_limits_clamp(1, &m1_deg);
             uint16_t a0 = (uint16_t)(m0_deg * 100.0f);
             uint16_t a1 = (uint16_t)(m1_deg * 100.0f);
 
@@ -669,10 +673,20 @@ static void motor1_disc_task(void *arg)
                 if (a >  (float)M_PI) a -= 2.0f * (float)M_PI;
                 if (a < -(float)M_PI) a += 2.0f * (float)M_PI;
 
-                torque = (float)m1_user_sign * compute_detent_torque(
-                    a, (float)m1_user_sign * velocity,
-                    (int)motor_control_get_detents(1), 1,
-                    DETENT_STYLE_AUTO, NULL, NULL);
+                /* Soft ends: past either limit the spring law takes over, so
+                 * the knob cannot be pushed beyond the travel Board A asked
+                 * for.  Inside them the normal detents apply. */
+                float limit_torque = 0.0f;
+                if (motor_control_limits_torque(1, a,
+                                                (float)m1_user_sign * velocity,
+                                                &limit_torque)) {
+                    torque = (float)m1_user_sign * limit_torque;
+                } else {
+                    torque = (float)m1_user_sign * compute_detent_torque(
+                        a, (float)m1_user_sign * velocity,
+                        (int)motor_control_get_detents(1), 1,
+                        DETENT_STYLE_AUTO, NULL, NULL);
+                }
             } else if (mode == MOTOR_MODE_END_STOP) {
                 float velocity = motor1.shaft_velocity;
                 torque = fabsf(velocity) < DISC_DEADBAND
