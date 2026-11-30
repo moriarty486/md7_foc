@@ -13,7 +13,7 @@
  */
 
 #include "comm/uart_comm_b.h"
-#include "core/cmd_protocol.h"
+#include "md7_protocol.h"
 #include "motor_control_b.h"
 #include "motor_cascade.h"
 #include "core/pin_config_b.h"
@@ -49,8 +49,8 @@ static void calibration_task(void *arg)
 #define UART_BAUD_DEFAULT   460800
 #define UART_BUF_SIZE       1024
 
-/* ── Frame format — see uart_frame.h ─────────────── */
-#include "core/uart_frame.h"
+/* ── Frame format — see md7_uart_frame.h ─────────────── */
+#include "md7_uart_frame.h"
 #define FRAME_OVERHEAD      UART_FRAME_OVERHEAD
 
 /* ── Receive state machine ───────────────────────── */

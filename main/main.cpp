@@ -24,7 +24,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "comm/uart_comm_b.h"
-#include "core/cmd_protocol.h"
+#include "md7_protocol.h"
 #include "motor_control_b.h"
 #include "motor_cascade.h"
 #include "hw/mt6701_ssi.h"

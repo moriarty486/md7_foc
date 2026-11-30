@@ -6,7 +6,7 @@
  */
 #pragma once
 
-#include "core/cmd_protocol.h"
+#include "md7_protocol.h"
 #include "esp_err.h"
 #include <stdbool.h>
 #include <stdint.h>

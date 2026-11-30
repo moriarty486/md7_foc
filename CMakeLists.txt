@@ -3,6 +3,16 @@
 cmake_minimum_required(VERSION 3.16)
 
 
+# Shared board-to-board protocol (one header for all three firmwares).
+set(MD7_PROTOCOL_DIR "${CMAKE_CURRENT_LIST_DIR}/../md7_protocol")
+if(NOT EXISTS "${MD7_PROTOCOL_DIR}/include/md7_protocol.h")
+    message(FATAL_ERROR
+        "md7_protocol component not found at ${MD7_PROTOCOL_DIR}.\n"
+        "It holds the shared board-to-board protocol header — check out "
+        "md7_protocol next to this project.")
+endif()
+list(APPEND EXTRA_COMPONENT_DIRS "${MD7_PROTOCOL_DIR}")
+
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(app-template)
 
