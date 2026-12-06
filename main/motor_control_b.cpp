@@ -1782,10 +1782,21 @@ void motor_control_beat_advance(uint8_t motor_idx)
                       2.0f * (float)M_PI);
     if (cal < 0.0f) cal += 2.0f * (float)M_PI;
 
+    /* The detent grid and motor_control_set_target_angle() both live in the
+     * USER frame, so the nearest centre must be derived from the user angle —
+     * not from the calibrated one.  The two coincide only on the reference
+     * wiring (user_sign = +1); with swapped motor phases (user_sign = -1) a
+     * target built from the calibrated angle arrives mirrored, and every beat
+     * lands ~135° away instead of one detent on.  Symptom: the Drum Looper
+     * step never advances, it cycles the same handful of steps forever. */
+    float u = fmodf(motor_control_user_from_cal(motor_idx, cal),
+                    2.0f * (float)M_PI);
+    if (u < 0.0f) u += 2.0f * (float)M_PI;
+
     /* One notch ahead of the NEAREST centre (roundf, not floorf: friction
      * stops the disc a hair behind the centre, and floorf would then pick the
      * centre it is already at — zero spring error, zero movement). */
-    float k    = roundf(cal / step);
+    float k    = roundf(u / step);
     float next = (k + 1.0f) * step;
     if (next >= 2.0f * (float)M_PI - 0.25f * step) next -= 2.0f * (float)M_PI;
     if (next < 0.0f) next += 2.0f * (float)M_PI;
