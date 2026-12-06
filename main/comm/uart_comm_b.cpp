@@ -13,6 +13,7 @@
  */
 
 #include "comm/uart_comm_b.h"
+#include "fw_version.h"
 #include "md7_protocol.h"
 #include "motor_control_b.h"
 #include "motor_cascade.h"
@@ -90,6 +91,7 @@ static const cmd_info_t s_cmd_table[] = {
     {CMD_DIAG_MOTOR,        2},   /* CMD + motor — factory encoder/motion self-test */
     {CMD_DIAG_MOTOR_DRIVE,  2},   /* CMD + motor — factory per-phase drive response */
     {CMD_UART_TEST,         4},   /* CMD + seq_hi + seq_lo + (payload ≥ 1) — min len */
+    {CMD_FW_VERSION,        1},   /* CMD only — Board A asks for the build id */
     {CMD_PING,              1},   /* CMD only */
 };
 
@@ -185,6 +187,15 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
         case CMD_DJ_SPIN: {
             uint8_t motor = data[0];
             motor_control_set_dj_spin(motor, data[1] != 0);
+            break;
+        }
+        case CMD_FW_VERSION: {
+            /* Identifies this board on Board A's diagnostics page.  Static
+             * and read-only, so it is answered from the UART task. */
+            uint8_t resp[3] = { FW_VERSION_MAJOR, FW_VERSION_MINOR,
+                                FW_VERSION_PATCH };
+            ESP_LOGI(TAG, "FW_VERSION → %u.%u.%u", resp[0], resp[1], resp[2]);
+            uart_comm_b_send_response(cmd, resp, sizeof(resp));
             break;
         }
         case CMD_DIAG_MOTOR: {
