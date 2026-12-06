@@ -585,6 +585,46 @@ static void motor0_knob_task(void *arg)
             }
         }
 
+        /* ── Fast shaft telemetry (2 ms): absolute angle + rate ────────
+         * The Turntable's scratch path consumes this instead of the 5 ms
+         * status above, cutting the sampling lag to ~1 ms.  Absolute angles
+         * make a lost frame harmless (see CMD_SHAFT_TELEMETRY), and sending
+         * the FOC observer's own rate stops the consumer from differencing a
+         * quantised angle and filtering the result twice. */
+        static uint32_t s_last_shaft_ms = 0;
+        if ((now_ms - s_last_shaft_ms) >= 2) {
+            s_last_shaft_ms = now_ms;
+            if (uart_comm_b_status_enabled()) {
+                float m0_deg = a * 180.0f / (float)M_PI;
+                if (m0_deg < 0.0f) m0_deg += 360.0f;
+                /* Unclamped on purpose: this is the platter's true angle, not
+                 * a knob jammed against an end of travel. */
+                float m1_deg = motor_control_get_angle_deg(1);
+
+                float r0 = 0.0f, r1 = 0.0f;
+                motor_control_get_motion_snapshot(0, NULL, &r0);
+                motor_control_get_motion_snapshot(1, NULL, &r1);
+                int32_t r0x = (int32_t)lroundf(r0 * 1800.0f / (float)M_PI);
+                int32_t r1x = (int32_t)lroundf(r1 * 1800.0f / (float)M_PI);
+                if (r0x > INT16_MAX) r0x = INT16_MAX;
+                if (r0x < INT16_MIN) r0x = INT16_MIN;
+                if (r1x > INT16_MAX) r1x = INT16_MAX;
+                if (r1x < INT16_MIN) r1x = INT16_MIN;
+
+                uint16_t s0 = (uint16_t)(m0_deg * 100.0f + 0.5f);
+                uint16_t s1 = (uint16_t)(m1_deg * 100.0f + 0.5f);
+                uint8_t shaft[9] = {
+                    0x03,                                   /* mask: M0 + M1 */
+                    (uint8_t)(s0 >> 8), (uint8_t)(s0 & 0xFF),
+                    (uint8_t)((uint16_t)r0x >> 8), (uint8_t)r0x,
+                    (uint8_t)(s1 >> 8), (uint8_t)(s1 & 0xFF),
+                    (uint8_t)((uint16_t)r1x >> 8), (uint8_t)r1x,
+                };
+                uart_comm_b_send_command(CMD_SHAFT_TELEMETRY, shaft,
+                                         sizeof(shaft));
+            }
+        }
+
         /* ── Periodic magnet field check (every 1 s) ─── */
         static uint32_t s_last_mag_check_ms = 0;
         if ((now_ms - s_last_mag_check_ms) >= 1000) {
