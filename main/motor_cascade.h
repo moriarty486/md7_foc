@@ -29,6 +29,11 @@ bool motor_cascade_m0_held(void);
 /** Returns true if cascade is currently active. */
 bool motor_cascade_is_active(void);
 
+/** Call on every beat pulse: the cascade treats a hand nudge on M0 as a
+ *  relative one-detent deviation while the transport is running, instead of
+ *  an accumulated target the beat keeps invalidating. */
+void motor_cascade_note_beat(void);
+
 /**
  * Process one update tick.  Call from the main motor loop.
  *

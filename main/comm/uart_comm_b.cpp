@@ -310,6 +310,7 @@ static void handle_command(uint8_t cmd, const uint8_t *data, size_t data_len)
              * spring-hold.  The motor ALWAYS tries to advance — even
              * while the user grabs the disc.  The encoder notch is the
              * only step authority (Board A follows it). */
+            motor_cascade_note_beat();
             if (motor_cascade_is_active()) {
                 motor_control_beat_advance(1);
                 ESP_LOGI(TAG, "[SYNC] BEAT advance M1");

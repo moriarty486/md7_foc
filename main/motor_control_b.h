@@ -207,6 +207,12 @@ void motor_control_beat_advance(uint8_t motor_idx);
  *  had time to settle (~300 ms), restoring normal detent feel. */
 void motor_control_beat_hold_poll(void);
 
+/** Arm the same timed release for a position move made outside
+ *  motor_control_beat_advance() (the looper's M0→M1 scrub).  Without it the
+ *  motor stays held by the position loop and the hand cannot turn it until
+ *  something else changes its mode. */
+void motor_control_schedule_detent_release(uint8_t motor_idx, uint32_t delay_us);
+
 /** Get the current motor mode for a motor. */
 motor_mode_t motor_control_get_mode(uint8_t motor_idx);
 

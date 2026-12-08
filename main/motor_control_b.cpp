@@ -1765,7 +1765,11 @@ void motor_control_release_to_detent(uint8_t motor_idx)
  * kick, and a timed release back to the detent.  The cascade moves M0 with
  * the same SET_ANGLE call, so both knobs move (and feel) alike.
  * ───────────────────────────────────────────────── */
-static int64_t s_beat_hold_release_at[2] = { 0, 0 };
+/* Pending "give this knob back to the detent law" deadlines.  Any command
+ * that drives a motor with SET_ANGLE holds it there — the position loop wins
+ * against the hand — so every such move has to arm its own release or the
+ * knob stays frozen until some other code happens to change its mode. */
+static int64_t s_detent_release_at[2] = { 0, 0 };
 
 void motor_control_beat_advance(uint8_t motor_idx)
 {
@@ -1811,15 +1815,21 @@ void motor_control_beat_advance(uint8_t motor_idx)
 
     /* Timed release: during PLAY the next beat re-arms the hold, so this only
      * fires in PAUSE/EDIT, where the detent feel has to come back. */
-    s_beat_hold_release_at[motor_idx] = esp_timer_get_time() + 300000;
+    s_detent_release_at[motor_idx] = esp_timer_get_time() + 300000;
+}
+
+void motor_control_schedule_detent_release(uint8_t motor_idx, uint32_t delay_us)
+{
+    if (motor_idx > 1) return;
+    s_detent_release_at[motor_idx] = esp_timer_get_time() + (int64_t)delay_us;
 }
 
 void motor_control_beat_hold_poll(void)
 {
     int64_t now = esp_timer_get_time();
     for (int i = 0; i < 2; i++) {
-        if (s_beat_hold_release_at[i] != 0 && now >= s_beat_hold_release_at[i]) {
-            s_beat_hold_release_at[i] = 0;
+        if (s_detent_release_at[i] != 0 && now >= s_detent_release_at[i]) {
+            s_detent_release_at[i] = 0;
             if (!motor_control_position_is_active((uint8_t)i)) continue;
             motor_control_release_to_detent((uint8_t)i);
         }
