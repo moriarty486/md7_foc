@@ -13,3 +13,9 @@ The FOC code in [main/motor_control_b.cpp](main/motor_control_b.cpp), [main/moto
 
 > [!CAUTION]
 > **Disclaimer:** modifying the FOC code is done entirely at your own risk. Damage caused by non-professional, unverified, or modified FOC code is not covered by any warranty, and **flashing modified FOC code voids the hardware warranty**.
+
+## Credits and license
+
+The core FOC source code comes from [SimpleFOC](https://simplefoc.com/) (© 2020 Antun Skuric, MIT License), consumed here through Espressif's `espressif/arduino-foc` and `espressif/esp_simplefoc` components. All credit for the FOC core belongs to the SimpleFOC project and its contributors.
+
+If you reuse or redistribute this project, **respect the SimpleFOC license terms**: keep the copyright and permission notice intact and follow the terms of the [SimpleFOC project](https://github.com/simplefoc/Arduino-FOC/blob/master/LICENSE). This repository's own code is released under CC0 / Public Domain (see [LICENSE](LICENSE)).
