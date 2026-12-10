@@ -9,7 +9,7 @@ The FOC code in [main/motor_control_b.cpp](main/motor_control_b.cpp), [main/moto
 **Only edit the FOC code if you know what you are doing.** If you do change it, treat the tuning as invalidated: re-check the current and velocity limits, and re-verify the loops on hardware before trusting the result.
 
 > [!WARNING]
-> **Passing invalid commands, or flashing non-professional and untested code, can permanently damage the hardware.** In the worst case, wrong current limits, gains, or commutation settings will burn out the motor, driver, or power stage, and destroy the board.
+> **Passing invalid commands to the FOC code, or flashing non-professional and untested FOC changes, can permanently damage the hardware.** In the worst case, wrong FOC current limits, gains, or commutation settings will burn out the motor, driver, or power stage, and destroy the board.
 
 > [!CAUTION]
-> **Disclaimer:** modifying the firmware is done entirely at your own risk. Damage caused by non-professional, unverified, or modified code is not covered by any warranty, and **flashing modified code voids the hardware warranty**.
+> **Disclaimer:** modifying the FOC code is done entirely at your own risk. Damage caused by non-professional, unverified, or modified FOC code is not covered by any warranty, and **flashing modified FOC code voids the hardware warranty**.
