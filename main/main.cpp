@@ -29,12 +29,78 @@
 #include "motor_cascade.h"
 #include "hw/mt6701_ssi.h"
 #include "core/pin_config_b.h"
+#include "fw_version.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static const char *TAG = "FOC";
+
+/* ── USB updater board-identification handshake ────────────────────
+ * The web updater sends "md7id? <8 hex token>" over the UART console and
+ * expects "MD7ID:B:<version>:<token>".  It runs during boot as well as in
+ * the main Commander loop, because the browser can reset the board when it
+ * opens the serial port. */
+static bool updater_identify_token(const char *line, size_t length,
+                                   char token[9])
+{
+    static const char prefix[] = "md7id? ";
+    const size_t prefix_len = sizeof(prefix) - 1;
+    if (length != prefix_len + 8 ||
+        strncmp(line, prefix, prefix_len) != 0) {
+        return false;
+    }
+    for (size_t i = 0; i < 8; ++i) {
+        char c = line[prefix_len + i];
+        bool hex = (c >= '0' && c <= '9') ||
+                   (c >= 'a' && c <= 'f') ||
+                   (c >= 'A' && c <= 'F');
+        if (!hex) return false;
+    }
+    memcpy(token, line + prefix_len, 8);
+    token[8] = '\0';
+    return true;
+}
+
+static bool updater_identify_reply(const char *line, size_t length)
+{
+    char token[9];
+    if (!updater_identify_token(line, length, token)) return false;
+    char reply[48];
+    int written = snprintf(reply, sizeof(reply), "MD7ID:B:%s:%s\n",
+                           FW_VERSION_STRING, token);
+    if (written > 0) {
+        Serial.write((const uint8_t *)reply,
+                     (size_t)(written < (int)sizeof(reply) ? written : (int)sizeof(reply) - 1));
+    }
+    return true;
+}
+
+static volatile bool s_updater_identify_active = false;
+static volatile bool s_updater_identify_stopped = false;
+
+static void updater_identify_task(void *arg)
+{
+    (void)arg;
+    char line[32];
+    size_t length = 0;
+    while (s_updater_identify_active) {
+        while (Serial.available() > 0) {
+            int ch = Serial.read();
+            if (ch < 0) break;
+            if (ch == '\n' || ch == '\r') {
+                updater_identify_reply(line, length);
+                length = 0;
+            } else if (length + 1 < sizeof(line)) {
+                line[length++] = (char)ch;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    s_updater_identify_stopped = true;
+    vTaskDelete(NULL);
+}
 
 
 
@@ -837,6 +903,11 @@ extern "C" void app_main(void)
 
     Serial.begin(115200);  /* needed for Commander input */
 
+    /* Answer the web updater while the motors are still aligning. */
+    s_updater_identify_active = true;
+    s_updater_identify_stopped = false;
+    xTaskCreate(updater_identify_task, "updater_id", 3072, NULL, 2, NULL);
+
     /* Prepare motor command ownership before runtime tasks. The UART is
      * intentionally started after blocking SimpleFOC alignment completes. */
     ESP_ERROR_CHECK(motor_control_init());
@@ -1043,6 +1114,23 @@ extern "C" void app_main(void)
      * are otherwise owned exclusively by their 1 kHz tasks. */
     static Commander command = Commander(Serial);
 
+    /* Web updater board identification (the leading 'm' is consumed by
+     * Commander, so reconstruct the full "md7id? <token>" line). */
+    command.add(
+        'm', [](char *cmd) {
+            char line[24];
+            size_t length = 0;
+            line[length++] = 'm';
+            while (length + 1 < sizeof(line) &&
+                   cmd[length - 1] != '\0' &&
+                   cmd[length - 1] != '\n' &&
+                   cmd[length - 1] != '\r') {
+                line[length] = cmd[length - 1];
+                length++;
+            }
+            updater_identify_reply(line, length);
+        }, (char *)"updater identify");
+
     /* Zero‑point calibration — send 'Z' to lock current angle as center */
     command.add(
         'Z', [](char *) {
@@ -1186,6 +1274,12 @@ extern "C" void app_main(void)
     xTaskCreatePinnedToCore(boot_spin_test_task, "boot_spin", 3072, NULL, 4,
                             NULL, 0);
 #endif
+
+    /* Stop the boot-time handshake listener before Commander takes over. */
+    s_updater_identify_active = false;
+    for (int i = 0; i < 100 && !s_updater_identify_stopped; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
 
     /* ── Main loop: handle serial commands ────────────── */
     for (;;) {

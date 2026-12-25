@@ -14,7 +14,7 @@ endif()
 list(APPEND EXTRA_COMPONENT_DIRS "${MD7_PROTOCOL_DIR}")
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
-project(app-template)
+project(md7_board_b)
 
 # Board B never mounts a filesystem.  This machine's IDF is patched for
 # exFAT + GPT (Board C needs it, see ml_synth_sampler_example/README.md),
