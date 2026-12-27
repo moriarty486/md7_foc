@@ -132,6 +132,14 @@ typedef enum {
 #define VELOCITY_OVERRUN_ERROR_RAD_S 1.00f
 #define VELOCITY_HELD_SPEED_RAD_S   0.50f
 #define VELOCITY_HELD_ERROR_RAD_S   1.00f
+/* How close the loop must get to the target before the held-platter detector
+ * is armed.  A start from rest passes through the held band (speed below
+ * VELOCITY_HELD_SPEED_RAD_S while the error is still large) by construction;
+ * treating that as "released from a hold" reset the PID at 0.5 rad/s and
+ * wiped the learned DJ hold-voltage precharge, so every resume crawled back
+ * to 33 1/3 RPM over ~10 s.  Only a loop that has actually reached speed can
+ * be "held". */
+#define VELOCITY_AT_SPEED_ERROR_RAD_S 0.15f
 
 /* Telemetry-only speed smoothing.  The shaft velocity in the status frame is
  * what Board A maps to the DJ deck's playback rate, and this vendored
@@ -218,6 +226,7 @@ static bool s_velocity_active[2] = { false, false };
 static float s_velocity_target_rad_s[2] = { 0.0f, 0.0f };
 /* True while the disc is being held against the commanded spin. */
 static bool s_velocity_held[2] = { false, false };
+static bool s_velocity_at_speed[2] = { false, false };
 static bool s_velocity_overrun[2] = { false, false };
 /* Velocity-loop gains, seeded from the VELOCITY_* constants above and
  * adjustable at runtime for bench tuning.  Only the owning motor task
@@ -996,6 +1005,8 @@ static void apply_mode_owned(uint8_t motor_idx, motor_mode_t mode)
     clear_position_owned(motor_idx);
     s_velocity_active[motor_idx] = false;
     s_velocity_target_rad_s[motor_idx] = 0.0f;
+    s_velocity_held[motor_idx] = false;
+    s_velocity_at_speed[motor_idx] = false;
     s_commanded_torque_active[motor_idx] = false;
     s_estopped[motor_idx] = false;
     s_mode[motor_idx].store((uint8_t)mode, std::memory_order_release);
@@ -1079,7 +1090,10 @@ void motor_control_process_commands(uint8_t motor_idx)
             configure_torque_owned(motor_idx,
                                    s_commanded_torque_voltage[motor_idx]);
             break;
-        case MOTOR_CMD_SET_VELOCITY:
+        case MOTOR_CMD_SET_VELOCITY: {
+            const bool was_active = s_velocity_active[motor_idx];
+            const float prev_target = s_velocity_target_rad_s[motor_idx];
+            const float speed_now = motor->shaft_velocity;
             clear_position_owned(motor_idx);
             s_commanded_torque_active[motor_idx] = false;
             s_estopped[motor_idx] = false;
@@ -1087,6 +1101,7 @@ void motor_control_process_commands(uint8_t motor_idx)
             s_velocity_active[motor_idx] = fabsf(command.value_float) > 0.01f;
             s_velocity_held[motor_idx] = false;
             s_velocity_overrun[motor_idx] = false;
+            s_velocity_at_speed[motor_idx] = false;
             if (s_velocity_active[motor_idx]) {
                 motor->controller = MotionControlType::velocity;
                 motor->torque_controller = TorqueControlType::voltage;
@@ -1099,21 +1114,39 @@ void motor_control_process_commands(uint8_t motor_idx)
                 /* Precharge with the learned DJ hold voltage: without it the
                  * platter crawls up for ~10 s and the platter-master deck
                  * sounds slow while it does.  Harmless for other targets. */
-                if (fabsf(command.value_float - DJ_PLATTER_SPEED_RAD_S) < 0.1f &&
+                if (fabsf(fabsf(command.value_float) -
+                          DJ_PLATTER_SPEED_RAD_S) < 0.1f &&
                     fabsf(s_dj_hold_voltage[motor_idx]) > 0.05f) {
                     motor->PID_velocity.set_integral(
-                        s_dj_hold_voltage[motor_idx]);
+                        command.value_float > 0.0f
+                            ? fabsf(s_dj_hold_voltage[motor_idx])
+                            : -fabsf(s_dj_hold_voltage[motor_idx]));
                 }
                 motor->LPF_velocity.Tf = s_velocity_lpf_tf[motor_idx];
                 motor->voltage_limit = VELOCITY_OUTPUT_LIMIT_V;
                 motor->velocity_limit = VELOCITY_TARGET_LIMIT_RAD_S;
                 motor->target = command.value_float;
             } else {
+                /* Stopping the DJ platter: remember the drive voltage it
+                 * was holding, so the next start precharges from that even
+                 * when the steady-state learner has not run long enough yet
+                 * (short first play, then pause and resume). */
+                if (was_active && fabsf(prev_target - speed_now) < 0.5f &&
+                    fabsf(fabsf(prev_target) -
+                          DJ_PLATTER_SPEED_RAD_S) < 0.1f &&
+                    fabsf(motor->PID_velocity.get_integral()) > 0.05f) {
+                    /* The PID integral is the drive voltage being held; the
+                     * output voltage also carries the noisy proportional
+                     * term, so precharge from the integral alone. */
+                    s_dj_hold_voltage[motor_idx] =
+                        fabsf(motor->PID_velocity.get_integral());
+                }
                 configure_torque_owned(motor_idx, 0.0f);
             }
             ESP_LOGI(TAG, "Motor %u velocity target=%.2f rad/s", motor_idx,
                      (double)command.value_float);
             break;
+        }
         case MOTOR_CMD_SET_VELOCITY_GAINS:
             /* Any NAN field is left unchanged, so one knob can be tuned
              * at a time.  A live loop re-applies and resets the PID. */
@@ -1128,6 +1161,7 @@ void motor_control_process_commands(uint8_t motor_idx)
                 motor->PID_velocity.D = s_velocity_pid_d[motor_idx];
                 motor->PID_velocity.output_ramp = s_velocity_ramp[motor_idx];
                 motor->PID_velocity.reset();
+                s_velocity_at_speed[motor_idx] = false;
                 motor->LPF_velocity.Tf = s_velocity_lpf_tf[motor_idx];
             }
             ESP_LOGI(TAG, "Motor %u velocity gains P=%.3f I=%.3f D=%.4f lpf=%.4f ramp=%.0f",
@@ -1267,12 +1301,28 @@ bool motor_control_run_velocity(uint8_t motor_idx)
      * proportional term alone and stops there.  Holding torque while the
      * disc is actually held is unchanged (still the full voltage limit). */
     float error = target - motor->shaft_velocity;
-    bool held = fabsf(motor->shaft_velocity) < VELOCITY_HELD_SPEED_RAD_S &&
-                fabsf(error) > VELOCITY_HELD_ERROR_RAD_S;
+    /* The guard state machines below watch the smoothed velocity (the same
+     * 50 ms EMA Board A receives), not the raw 1 ms estimate: the MT6701's
+     * 0.022 deg/count quantisation makes one raw sample good to only
+     * ~0.38 rad/s, so a single noisy sample past target+1 rad/s armed the
+     * overrun guard and the next sample wiped the PID integral — including
+     * the precharge — right after every spin-up.  The control loop itself
+     * still uses motor->shaft_velocity for instant hand-scratch response. */
+    const float v_guard = s_velocity_publish_rad_s[motor_idx];
+    const float guard_error = target - v_guard;
+    bool held = s_velocity_at_speed[motor_idx] &&
+                fabsf(v_guard) < VELOCITY_HELD_SPEED_RAD_S &&
+                fabsf(guard_error) > VELOCITY_HELD_ERROR_RAD_S;
     if (s_velocity_held[motor_idx] && !held) {
         motor->PID_velocity.reset();
     }
     s_velocity_held[motor_idx] = held;
+    /* Arm the held detector only once the loop has actually reached the
+     * commanded speed; a spin-up from rest passes through the held band by
+     * construction and must keep its precharged integral. */
+    if (fabsf(guard_error) < VELOCITY_AT_SPEED_ERROR_RAD_S) {
+        s_velocity_at_speed[motor_idx] = true;
+    }
 
     /* A hand fast-forwarding the disc keeps the loop's error large and
      * negative for as long as the push lasts, which charges PID_velocity's
@@ -1284,7 +1334,7 @@ bool motor_control_run_velocity(uint8_t motor_idx)
      * settles without dipping under nominal.  A hand *dragging* the disc
      * (positive error) is deliberately left alone -- the positive charge is
      * what makes the catch-up snappy. */
-    bool overrun = error < -VELOCITY_OVERRUN_ERROR_RAD_S;
+    bool overrun = guard_error < -VELOCITY_OVERRUN_ERROR_RAD_S;
     if (s_velocity_overrun[motor_idx] && !overrun) {
         motor->PID_velocity.reset();
     }
@@ -1293,10 +1343,11 @@ bool motor_control_run_velocity(uint8_t motor_idx)
     /* Learn the steady-state drive voltage for the DJ platter speed (see
      * s_dj_hold_voltage): only after the loop has actually been settled at
      * speed for a while, so a transient catch-up voltage is never recorded. */
-    if (fabsf(target - DJ_PLATTER_SPEED_RAD_S) < 0.1f &&
-        fabsf(error) < 0.1f) {
+    if (fabsf(fabsf(target) - DJ_PLATTER_SPEED_RAD_S) < 0.1f &&
+        fabsf(guard_error) < 0.1f) {
         if (++s_dj_settle_cnt[motor_idx] > DJ_HOLD_SETTLE_TICKS) {
-            s_dj_hold_voltage[motor_idx] = motor->voltage.q;
+            s_dj_hold_voltage[motor_idx] =
+                fabsf(motor->PID_velocity.get_integral());
         }
     } else {
         s_dj_settle_cnt[motor_idx] = 0;

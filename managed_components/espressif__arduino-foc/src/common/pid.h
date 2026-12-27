@@ -29,6 +29,7 @@ public:
      *  forward the learned DJ platter hold voltage so spin-up does not
      *  crawl up from 0 V for ~10 s. */
     void set_integral(float v) { integral_prev = v; }
+    float get_integral() const { return integral_prev; }
 
     float P; //!< Proportional gain 
     float I; //!< Integral gain 
